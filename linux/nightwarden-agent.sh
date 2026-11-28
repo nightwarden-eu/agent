@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.8.0"
+AGENT_VERSION="1.8.1"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -879,6 +879,11 @@ install_new() {  # $1 stažený soubor ($BIN.new), $2 same = stejná verze jako 
 update_target() {  # $1 URL, $2 klíč, $3 CA
   local hdr resp code ver sha src rc=0
   hdr="$(mktemp)"; resp="$(mktemp)"
+  # 1.8.1 (review #544): úklid i při Ctrl+C / SIGTERM uprostřed dotazu – $hdr obsahuje klíč agenta. Funkce běží
+  # v podshellu ($(update_target …)), trap tedy platí jen pro ni; cesty rozbalené hned (jako u send). Signál = konec
+  # s chybou, při něm se spustí trap EXIT.
+  trap "rm -f '$hdr' '$resp'" EXIT
+  trap 'exit 130' INT TERM HUP
   printf 'Authorization: Bearer %s\nUser-Agent: nightwarden-agent/%s\n' "$2" "$AGENT_VERSION" >"$hdr"
   code="$(curl --silent --show-error --proto =https --proto-redir =https --connect-timeout 20 --max-time 60 \
           --header @"$hdr" ${3:+--cacert "$3"} --output "$resp" --write-out '%{http_code}' \
