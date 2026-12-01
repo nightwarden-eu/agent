@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.9.0"
+AGENT_VERSION="1.10.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -119,6 +119,7 @@ json_list() {
 #   Debian: uname -v "#1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01)"          -> 6.1.76-1        linux
 #   Ubuntu: /proc/version_signature "Ubuntu 5.15.0-91.101-generic 5.15.131"        -> 5.15.0-91.101   linux (aws -> linux-aws)
 #   RHEL / Alma / Rocky / Oracle / Fedora: uname -r "5.14.0-362.8.1.el9_3.x86_64"  -> 5.14.0-362.8.1.el9_3 kernel
+#   openEuler (1.10.0, #579): uname -r "5.10.0-182.0.0.95.oe2203sp3.x86_64"     -> 5.10.0-182.0.0.95.oe2203sp3 kernel
 #   Alpine: uname -r "6.6.14-0-lts"                                                -> 6.6.14-r0       linux-lts
 kernel_package() {
   local ids="$1" release="$2" uv="$3" sig="$4"
@@ -135,7 +136,7 @@ kernel_package() {
       printf '%s\n' "$uv" | sed -n 's/.* Debian \([0-9][^ ]*\) .*/\1\tlinux/p' | head -n1 ;;
     *" alpine "*)
       printf '%s\n' "$release" | sed -n 's/^\([0-9][0-9.]*\)-\([0-9][0-9]*\)-\([a-z0-9]*\)$/\1-r\2\tlinux-\3/p' ;;
-    *" rhel "*|*" fedora "*|*" centos "*|*" almalinux "*|*" rocky "*|*" ol "*|*" amzn "*)
+    *" rhel "*|*" fedora "*|*" centos "*|*" almalinux "*|*" rocky "*|*" ol "*|*" amzn "*|*" openEuler "*|*" openeuler "*)
       printf '%s\n' "$release" | awk '{ v = $0; sub(/\.(x86_64|aarch64|ppc64le|s390x|i686)(\+[a-z0-9]+)?$/, "", v)
           if (v != $0) print v "\t" (v ~ /uek/ ? "kernel-uek" : "kernel") }' ;;
   esac
@@ -145,10 +146,22 @@ kernel_package() {
 reboot_state() {
   local dir="${PCVE_TEST_RUN_DIR:-/var/run}" rc
   if [ -e "$dir/reboot-required" ]; then printf 'true\treboot-required\n'; return; fi
+  # 1.10.0 (#579): SUSE – zypper po aktualizaci jádra / knihoven založí /run/reboot-needed
+  if [ -e "$dir/reboot-needed" ]; then printf 'true\treboot-needed\n'; return; fi
   if [ -n "${PCVE_TEST_NEEDS_RESTARTING:-}" ]; then
     rc="$PCVE_TEST_NEEDS_RESTARTING"
   elif command -v needs-restarting >/dev/null 2>&1; then  # dnf-utils / yum-utils: 1 = restart potřeba
     rc=0; timeout 120 needs-restarting -r >/dev/null 2>&1 || rc=$?
+  elif [ -n "${PCVE_TEST_ZYPPER_RC:-}" ] || command -v zypper >/dev/null 2>&1; then
+    # 1.10.0 (#579): SUSE – `zypper needs-rebooting` jen čte; 102 = restart potřeba, 0 = ne
+    rc="${PCVE_TEST_ZYPPER_RC:-}"
+    if [ -z "$rc" ]; then rc=0; timeout 120 zypper --non-interactive --quiet needs-rebooting >/dev/null 2>&1 || rc=$?; fi
+    case "$rc" in
+      0) printf 'false\tzypper\n' ;;
+      102) printf 'true\tzypper\n' ;;
+      *) printf 'null\t\n' ;;
+    esac
+    return
   else
     printf 'null\t\n'; return
   fi
@@ -157,6 +170,26 @@ reboot_state() {
     1) printf 'true\tneeds-restarting\n' ;;
     *) printf 'null\t\n' ;;
   esac
+}
+
+# 1.10.0 (#579): živé záplaty jádra. Aktivní moduly z /sys/kernel/livepatch (obecné rozhraní jádra: Ubuntu Livepatch,
+# kpatch u RHEL, kernel-livepatch u SUSE) a u Ubuntu stav klienta Livepatch jako JSON (jen čtení, max 64 KiB) –
+# seznam opravených CVE z něj vybírá server (core.livepatch), ať jde opravit bez nové verze agenta.
+livepatch_active() {
+  local dir="${PCVE_TEST_LIVEPATCH_DIR:-/sys/kernel/livepatch}" d
+  [ -d "$dir" ] || return 0
+  for d in "$dir"/*/; do
+    [ -r "${d}enabled" ] && [ "$(cat "${d}enabled" 2>/dev/null)" = "1" ] && basename "$d"
+  done
+  return 0
+}
+
+livepatch_status() {
+  if [ -n "${PCVE_TEST_LIVEPATCH_JSON:-}" ]; then head -c 65536 "$PCVE_TEST_LIVEPATCH_JSON"
+  elif command -v canonical-livepatch >/dev/null 2>&1; then
+    timeout 30 canonical-livepatch status --format=json 2>/dev/null | head -c 65536
+  fi
+  return 0
 }
 
 # Služby se starými knihovnami po aktualizaci: jen když je needrestart nainstalovaný (nic se neinstaluje)
@@ -216,6 +249,9 @@ payload() {
   printf ',"services_restart":'
   services_restart | json_list 100 '^[A-Za-z0-9][A-Za-z0-9@._:\\-]*$'
   printf ',"last_boot":%s,' "$(jstr "$(last_boot)")"
+  printf '"livepatch":{"active":'
+  livepatch_active | json_list 20 '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+  printf ',"status":%s},' "$(jstr "$(livepatch_status)")"
   printf '"packages":'
   if [ -n "$fmt" ]; then packages_json "$fmt" <"$pkgs_file"; else printf '[]'; fi
   printf '}\n'
