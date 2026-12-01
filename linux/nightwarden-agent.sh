@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.10.0"
+AGENT_VERSION="1.11.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -84,10 +84,14 @@ collect_packages() {
     if command -v dpkg-query >/dev/null 2>&1; then
       fmt=dpkg
       raw() { dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\t${source:Package}\t${Version}\n' 2>/dev/null; }
+    elif command -v pacman >/dev/null 2>&1; then
+      fmt=pacman  # 1.11.0 (#579): Arch Linux – `pacman -Q` = „jméno verze“
+      raw() { pacman -Q 2>/dev/null; }
     elif command -v rpm >/dev/null 2>&1; then
       fmt=rpm
       # #347 (1.6.0): verze s epochou (1:3.0.7-27.el9) jako v opravách OSV; bez epochy jen verze-release
-      raw() { rpm -qa --qf '%{NAME}\t\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n' 2>/dev/null; }
+      # 1.11.0 (#579): i zdrojový balíček (SOURCERPM) – Mageia / Fedora vedou opravy podle zdrojových jmen
+      raw() { rpm -qa --qf '%{NAME}\t%{SOURCERPM}\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n' 2>/dev/null; }
     elif command -v apk >/dev/null 2>&1; then
       fmt=apk
       raw() { apk list -I 2>/dev/null; }
@@ -97,8 +101,14 @@ collect_packages() {
   case "$fmt" in
     dpkg)  # jen nainstalované (ii), bez architektury v názvu (libc6:amd64)
       raw | awk -F '\t' '$1 ~ /^ii/ { split($2, a, ":"); print a[1] "\t" $3 "\t" $4 }' ;;
-    rpm)
-      raw | awk -F '\t' '$1 != "" && $1 != "gpg-pubkey" { print $1 "\t\t" $3 }' ;;
+    rpm)  # zdroj „openssl-3.0.7-27.el9.src.rpm“ -> „openssl“ (bez verze a release); „(none)“ = bez zdroje
+      raw | awk -F '\t' '$1 != "" && $1 != "gpg-pubkey" {
+          src = $2; if (!sub(/\.(no)?src\.rpm$/, "", src)) src = ""
+          n = split(src, p, "-"); s = ""
+          if (n >= 3) { s = p[1]; for (i = 2; i <= n - 2; i++) s = s "-" p[i] }
+          print $1 "\t" s "\t" $3 }' ;;
+    pacman)  # „openssl 3.4.0-1“
+      raw | awk 'NF == 2 && $1 ~ /^[A-Za-z0-9@._+-]+$/ { print $1 "\t\t" $2 }' ;;
     apk)  # busybox-1.36.1-r29 x86_64 {busybox} (GPL-2.0-only) [installed]
       raw | awk '{ n = split($1, p, "-"); if (n < 3) next
                    ver = p[n-1] "-" p[n]; name = p[1]; for (i = 2; i <= n - 2; i++) name = name "-" p[i]
@@ -188,8 +198,14 @@ livepatch_status() {
   if [ -n "${PCVE_TEST_LIVEPATCH_JSON:-}" ]; then head -c 65536 "$PCVE_TEST_LIVEPATCH_JSON"
   elif command -v canonical-livepatch >/dev/null 2>&1; then
     timeout 30 canonical-livepatch status --format=json 2>/dev/null | head -c 65536
-  fi
+  fi | livepatch_minimize
   return 0
+}
+
+# 1.11.0 (review #585): ze stavu Livepatch pryč identifikátory stroje a účtu – server potřebuje jen Status[*]
+livepatch_minimize() {  # JSON na jeden řádek, klíče pryč, čárka před „}“ po odebraném posledním klíči pryč
+  tr '\n' ' ' | sed -E -e 's/"(Machine-Id|Machine-Token|Tier|Client-Version|Architecture|CPU-Model|Boot-Time|Uptime|Last-Check)"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,?//g' \
+    -e 's/,[[:space:]]*}/}/g'
 }
 
 # Služby se starými knihovnami po aktualizaci: jen když je needrestart nainstalovaný (nic se neinstaluje)
