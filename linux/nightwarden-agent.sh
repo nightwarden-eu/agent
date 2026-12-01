@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.11.0"
+AGENT_VERSION="1.12.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -58,7 +58,8 @@ packages_json() {
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\001-\037\177]/, "", s); return s }
     $1 != "" && $3 != "" {
       if (n++) print ","
-      print "{\"name\":\"" esc($1) "\",\"version\":\"" esc($3) "\",\"source\":\"" src_kind "\""
+      kind = ($4 != "") ? $4 : src_kind  # 1.12.0: 4. sloupec = druh (pypi / npm / gem / composer)
+      print "{\"name\":\"" esc($1) "\",\"version\":\"" esc($3) "\",\"source\":\"" kind "\""
       if ($2 != "" && $2 != $1) print ",\"src\":\"" esc($2) "\""
       print "}"
     }
@@ -114,6 +115,75 @@ collect_packages() {
                    ver = p[n-1] "-" p[n]; name = p[1]; for (i = 2; i <= n - 2; i++) name = name "-" p[i]
                    origin = $3; gsub(/[{}]/, "", origin); print name "\t" origin "\t" ver }' ;;
   esac
+}
+
+# --------------------------------------------------------------------------- balíčky mimo distribuci (1.12.0)
+# #579 bod 6: systémové pip / npm -g / gem / composer JEN ze souborů metadat – žádný pip, npm, gem ani composer se
+# nespouští (načítají pluginy a konfiguraci). Pevné cesty, nejvýš LANG_MAX záznamů na zdroj, timeout na celé čtení.
+# Výstup: jméno<TAB><TAB>verze<TAB>druh. PCVE_TEST_ROOT = kořen pro testy (fixtures se strukturou adresářů).
+LANG_MAX=2000
+
+lang_root() { printf '%s' "${PCVE_TEST_ROOT:-}"; }
+
+lang_pip() {  # *.dist-info: jen balíčky, které nainstaloval pip / uv (INSTALLER), ne správce balíčků distribuce
+  local r d m inst
+  r="$(lang_root)"
+  for d in "$r"/usr/lib/python3*/site-packages "$r"/usr/local/lib/python3*/site-packages \
+           "$r"/usr/local/lib/python3*/dist-packages; do
+    [ -d "$d" ] || continue
+    for m in "$d"/*.dist-info/METADATA; do
+      [ -f "$m" ] && [ ! -L "$m" ] || continue
+      inst="$(head -c 64 "${m%/METADATA}/INSTALLER" 2>/dev/null | head -n1)"
+      case "$inst" in pip|uv) ;; *) continue ;; esac
+      head -n 40 "$m" | awk -F ': ' '$1 == "Name" && n == "" { n = $2 } $1 == "Version" && v == "" { v = $2 }
+        END { gsub(/\r/, "", n); gsub(/\r/, "", v); if (n != "" && v != "") print tolower(n) "\t\t" v "\tpypi" }'
+    done
+  done | head -n "$LANG_MAX"
+}
+
+lang_npm() {  # globální moduly: jméno z adresáře (i @scope/jméno), verze z package.json
+  local r d p name ver
+  r="$(lang_root)"
+  for d in "$r"/usr/lib/node_modules "$r"/usr/local/lib/node_modules; do
+    [ -d "$d" ] || continue
+    for p in "$d"/*/package.json "$d"/@*/*/package.json; do
+      [ -f "$p" ] && [ ! -L "$p" ] || continue
+      name="${p#"$d"/}"; name="${name%/package.json}"
+      [ "$name" = "npm" ] && continue  # samotné npm patří k Node.js
+      ver="$(head -c 65536 "$p" | tr '\n' ' ' | sed -n 's/^[^{]*{.*"version"[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*$/\1/p' | head -n1)"
+      [ -n "$ver" ] && printf '%s\t\t%s\tnpm\n' "$name" "$ver"
+    done
+  done | head -n "$LANG_MAX"
+}
+
+lang_gem() {  # specifications/<jméno>-<verze>[-platforma].gemspec – jen názvy souborů, gemspec se nenačítá
+  local r d
+  r="$(lang_root)"
+  for d in "$r"/usr/lib/ruby/gems/*/specifications "$r"/var/lib/gems/*/specifications \
+           "$r"/usr/local/lib/ruby/gems/*/specifications "$r"/usr/share/gems/specifications; do
+    [ -d "$d" ] || continue
+    ls -1 "$d" 2>/dev/null | sed -n 's/\.gemspec$//p'
+  done | awk '{ if (match($0, /-[0-9]/)) { name = substr($0, 1, RSTART - 1); rest = substr($0, RSTART + 1)
+                 split(rest, a, "-"); print name "\t\t" a[1] "\tgem" } }' | head -n "$LANG_MAX"
+}
+
+lang_composer() {  # globální composer: vendor/composer/installed.json (jméno + verze, bez spouštění)
+  local r f
+  r="$(lang_root)"
+  for f in "$r"/root/.config/composer/vendor/composer/installed.json "$r"/root/.composer/vendor/composer/installed.json; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    head -c 4194304 "$f" | awk '
+      /"name"[[:space:]]*:/ { if (match($0, /"name"[[:space:]]*:[[:space:]]*"[^"]+"/)) { s = substr($0, RSTART, RLENGTH)
+          sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s); name = s } }
+      /"version"[[:space:]]*:/ { if (name != "" && match($0, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+          s = substr($0, RSTART, RLENGTH); sub(/^"version"[[:space:]]*:[[:space:]]*"v?/, "", s); sub(/"$/, "", s)
+          if (name ~ /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/) print name "\t\t" s "\tcomposer"; name = "" } }'
+  done | head -n "$LANG_MAX"
+}
+
+collect_lang_packages() {
+  { lang_pip; lang_npm; lang_gem; lang_composer; } 2>/dev/null
+  return 0
 }
 
 # --------------------------------------------------------------------------- kernel, restart, služby (1.1.0)
@@ -202,10 +272,22 @@ livepatch_status() {
   return 0
 }
 
-# 1.11.0 (review #585): ze stavu Livepatch pryč identifikátory stroje a účtu – server potřebuje jen Status[*]
-livepatch_minimize() {  # JSON na jeden řádek, klíče pryč, čárka před „}“ po odebraném posledním klíči pryč
-  tr '\n' ' ' | sed -E -e 's/"(Machine-Id|Machine-Token|Tier|Client-Version|Architecture|CPU-Model|Boot-Time|Uptime|Last-Check)"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,?//g' \
-    -e 's/,[[:space:]]*}/}/g'
+# 1.12.0 (review #589): ze stavu Livepatch jen pole Status[…] (whitelist) – zbytek dokumentu (identifikátory stroje,
+# účtu, tier…) se neposílá. Hranice pole se hledají počítáním závorek mimo řetězce (popis opravy může „[“ obsahovat).
+livepatch_minimize() {
+  tr '\n' ' ' | awk '{
+    i = index($0, "\"Status\""); if (!i) exit
+    s = substr($0, i + 8); j = index(s, "["); if (!j) exit
+    pre = substr(s, 1, j - 1); if (pre !~ /^[[:space:]]*:[[:space:]]*$/) exit
+    s = substr(s, j); depth = 0; instr = 0; esc = 0
+    for (k = 1; k <= length(s); k++) {
+      c = substr(s, k, 1)
+      if (instr) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") instr = 0; continue }
+      if (c == "\"") instr = 1
+      else if (c == "[") depth++
+      else if (c == "]") { depth--; if (depth == 0) { printf "{\"Status\":%s}", substr(s, 1, k); exit } }
+    }
+  }'
 }
 
 # Služby se starými knihovnami po aktualizaci: jen když je needrestart nainstalovaný (nic se neinstaluje)
@@ -242,6 +324,8 @@ payload() {
   kernel="${PCVE_TEST_KERNEL:-$(uname -r)}"
   pkgs_file="$(mktemp)"
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
+  # testy (PCVE_TEST_PKGS) čtou balíčky mimo distribuci jen z vlastního kořene PCVE_TEST_ROOT, ne ze stroje
+  if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")"
   printf '"hostname":%s,"machine_id":%s,"ip":%s,' "$(jstr "$host")" "$(jstr "$machine_id")" "$(jstr "$ip")"
   printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s,' \
@@ -269,7 +353,7 @@ payload() {
   livepatch_active | json_list 20 '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
   printf ',"status":%s},' "$(jstr "$(livepatch_status)")"
   printf '"packages":'
-  if [ -n "$fmt" ]; then packages_json "$fmt" <"$pkgs_file"; else printf '[]'; fi
+  if [ -s "$pkgs_file" ]; then packages_json "${fmt:-none}" <"$pkgs_file"; else printf '[]'; fi
   printf '}\n'
   rm -f "$pkgs_file"
 }
