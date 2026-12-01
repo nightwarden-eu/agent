@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.8.1"
+AGENT_VERSION="1.9.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -67,7 +67,7 @@ packages_json() {
 
 # --------------------------------------------------------------------------- sběr dat (jen čtení)
 
-os_release_value() {  # ID / VERSION_ID / PRETTY_NAME z /etc/os-release
+os_release_value() {  # ID / VERSION_ID / PRETTY_NAME / ID_LIKE / *_CODENAME z /etc/os-release
   local file="${PCVE_TEST_OS_RELEASE:-/etc/os-release}"
   [ -r "$file" ] || file=/usr/lib/os-release
   [ -r "$file" ] || return 0
@@ -195,9 +195,13 @@ payload() {
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")"
   printf '"hostname":%s,"machine_id":%s,"ip":%s,' "$(jstr "$host")" "$(jstr "$machine_id")" "$(jstr "$ip")"
-  printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s},' \
+  printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s,' \
     "$(jstr "$(os_release_value ID)")" "$(jstr "$(os_release_value VERSION_ID)")" \
     "$(jstr "$(os_release_value PRETTY_NAME)")" "$(jstr "$kernel")"
+  # 1.9.0 (#579): odvozené distribuce (Mint, Pop!_OS, LMDE, Devuan…) – server z nich určí základ (Ubuntu / Debian)
+  printf '"id_like":%s,"version_codename":%s,"ubuntu_codename":%s,"debian_codename":%s},' \
+    "$(jstr "$(os_release_value ID_LIKE)")" "$(jstr "$(os_release_value VERSION_CODENAME)")" \
+    "$(jstr "$(os_release_value UBUNTU_CODENAME)")" "$(jstr "$(os_release_value DEBIAN_CODENAME)")"
   # 1.1.0: běžící kernel, restart, služby k restartu, poslední start
   local ids kpkg reboot rdir="${PCVE_TEST_RUN_DIR:-/var/run}"
   ids="$(os_release_value ID) $(os_release_value ID_LIKE)"
