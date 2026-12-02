@@ -32,7 +32,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.12.0"
+AGENT_VERSION="1.13.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -181,8 +181,49 @@ lang_composer() {  # globální composer: vendor/composer/installed.json (jméno
   done | head -n "$LANG_MAX"
 }
 
+# 1.13.0 (#579 bod 6, varianta A): snap a flatpak – jen inventář (server je nepáruje, data zranitelností pro ně nejsou).
+# Opět jen soubory metadat (snap / flatpak se nespouští), jen systémové instalace, ne ~/.local/share/flatpak.
+lang_snap() {  # /snap/<jméno>/current/meta/snap.yaml: version (+ type – base / os / snapd / gadget / kernel ne)
+  local r d y
+  r="$(lang_root)"
+  for d in "$r"/snap "$r"/var/lib/snapd/snap; do
+    [ -d "$d" ] || continue
+    for y in "$d"/*/current/meta/snap.yaml; do
+      [ -f "$y" ] || continue
+      head -c 8192 "$y" | awk -v dir="${y%/current/meta/snap.yaml}" '
+        /^name:/ { n = $2 } /^version:/ { v = $2 } /^type:/ { t = $2 }
+        END { gsub(/["\047\r]/, "", n); gsub(/["\047\r]/, "", v); gsub(/["\047\r]/, "", t)
+              if (n == "") { n = dir; sub(/.*\//, "", n) }
+              if (t ~ /^(base|os|core|snapd|gadget|kernel)$/) exit
+              # obsahové snapy s knihovnami pro jiné snapy (type: app) – šum v inventáři (review #600)
+              if (n ~ /^(gnome-[0-9]|kde-frameworks-|mesa-)/ || n == "gtk-common-themes") exit
+              if (n ~ /^[a-z0-9][a-z0-9-]*$/ && v != "") print n "\t\t" v "\tsnap" }'
+    done
+  done | sort -u | head -n "$LANG_MAX"
+}
+
+lang_flatpak() {  # /var/lib/flatpak/app/<id>/current/active/files/share/metainfo/<id>.(metainfo|appdata).xml: první <release version>
+  local r a id m f ver
+  r="$(lang_root)"
+  for a in "$r"/var/lib/flatpak/app/*/current/active; do
+    [ -d "$a" ] || continue
+    id="${a%/current/active}"; id="${id##*/}"
+    case "$id" in *[!A-Za-z0-9._-]*|'') continue ;; esac
+    f=""
+    for m in "$a/files/share/metainfo/$id.metainfo.xml" "$a/files/share/metainfo/$id.appdata.xml" \
+             "$a/files/share/appdata/$id.appdata.xml"; do
+      [ -f "$m" ] && { f="$m"; break; }
+    done
+    [ -n "$f" ] || continue
+    # ve specifikaci AppStream jsou <release> od nejnovějšího; verze jen bezpečné znaky
+    ver="$(head -c 262144 "$f" | tr '\n' ' ' | grep -o '<release[^>]*version="[^"]*"' | head -n1 \
+           | sed -n 's/.*version="\([0-9A-Za-z][0-9A-Za-z.+~_-]*\)".*/\1/p')"
+    [ -n "$ver" ] && printf '%s\t\t%s\tflatpak\n' "$id" "$ver"
+  done | head -n "$LANG_MAX"
+}
+
 collect_lang_packages() {
-  { lang_pip; lang_npm; lang_gem; lang_composer; } 2>/dev/null
+  { lang_pip; lang_npm; lang_gem; lang_composer; lang_snap; lang_flatpak; } 2>/dev/null
   return 0
 }
 
@@ -325,7 +366,7 @@ payload() {
   pkgs_file="$(mktemp)"
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
   # testy (PCVE_TEST_PKGS) čtou balíčky mimo distribuci jen z vlastního kořene PCVE_TEST_ROOT, ne ze stroje
-  if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
+  if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")"
   printf '"hostname":%s,"machine_id":%s,"ip":%s,' "$(jstr "$host")" "$(jstr "$machine_id")" "$(jstr "$ip")"
   printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s,' \
