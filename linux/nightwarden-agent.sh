@@ -13,7 +13,9 @@
 #                       volitelně --interval 4h|12h|1d|7d (#290, jak často se hlásit; výchozí 1d = denně)
 #   Četnost (1.3.0):    sudo nightwarden-agent configure --interval 12h   (změní plánování, konfigurace zůstane)
 #   Kontejnery (1.7.0): sudo nightwarden-agent configure --containers     (--no-containers vypne; výchozí vypnuto)
-#                       Docker / rootový Podman: jen čtení (ps, image inspect, image save), žádné exec / run / pull.
+#                       --containers=all i zastavené kontejnery (1.13.1, výchozí jen běžící)
+#                       co by se poslalo: nightwarden-agent payload --containers   (kontejnery, porty, Compose; nic neodešle)
+#                       Docker / rootový Podman: jen čtení (ps, inspect, image inspect, image save), žádné exec / run / pull.
 #                       Obsah image přes syft nebo trivy, jsou-li na stroji (agent nic nestahuje), jinak balíčky
 #                       dpkg / apk přečtené z vrstev image bez spuštění kontejneru (RPM image jen se syft / trivy).
 #   Ruční odeslání:     sudo nightwarden-agent run
@@ -32,7 +34,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.13.0"
+AGENT_VERSION="1.13.1"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -510,7 +512,7 @@ send() {
          # klíč stroje (#348) se nikdy nevypíše (výstup jde do logu cronu / journalu)
          echo "nightwarden-agent: report sent ($(wc -c <"$tmp") bytes): $(sed 's/"machine_key": *"[^"]*"/"machine_key": "(saved)"/' "$resp")"
          # v podshellu: vlastní úklid (trap) a chyba kontejnerů nikdy neshodí hlášení balíčků
-         [ "$(conf CONTAINERS)" = 1 ] && { ( containers_send ) || echo "nightwarden-agent: containers: failed ($?)" >&2; }
+         case "$(conf CONTAINERS)" in 1|all) ( containers_send ) || echo "nightwarden-agent: containers: failed ($?)" >&2 ;; esac
          true ;;
     429) echo "nightwarden-agent: server asks to wait: $(cat "$resp")" >&2 ;;
     *) die "server answered HTTP $code: $(cat "$resp")" ;;
@@ -538,7 +540,7 @@ save_machine_key() {  # $1 = soubor s odpovědí serveru
 #
 # Bezpečnost (agent běží jako root): do příkazů jde jen ID image ověřené regexem ^sha256:[0-9a-f]{64}$; názvy, tagy
 # a labely nikdy do shellu ani do argumentů (jen do JSON přes jstr a do URL přes urlenc). Jen čtecí příkazy runtime
-# (ps, image inspect, image save) – žádné exec / run / create / pull. Limity: 50 image na hlášení, 120 s na image,
+# (ps, inspect, image inspect, image save) – žádné exec / run / create / pull. Limity: 50 image na hlášení, 120 s na image,
 # image > 4 GB se přeskočí, nice / ionice, dočasné soubory v mktemp -d s úklidem.
 
 CT_MAX_IMAGES=50
@@ -561,7 +563,9 @@ ct_cleanup() { local d; for d in "${CT_CLEANUP[@]}"; do rm -rf -- "$d"; done; }
 
 ct_lock() {  # jeden běh kontejnerů najednou (timer + ruční run); podshell drží zámek do konce
   if [[ -z "${PCVE_NO_FLOCK:-}" ]] && command -v flock >/dev/null 2>&1; then  # PCVE_NO_FLOCK jen testy
-    exec 8>"$CT_LOCK" 2>/dev/null || return 0  # bez /run (nezvyklý systém) bez zámku
+    # #622: 2>/dev/null jen pro tento příkaz – `exec 8>… 2>/dev/null` přesměroval stderr celého běhu kontejnerů
+    # (všechny chybové hlášky, i „server answered HTTP …“, mizely)
+    { exec 8>"$CT_LOCK"; } 2>/dev/null || return 0  # bez /run (nezvyklý systém) bez zámku
     flock -n 8 || return 1
     return 0
   fi
@@ -576,10 +580,13 @@ ct_lock() {  # jeden běh kontejnerů najednou (timer + ruční run); podshell d
   return 1
 }
 
-ct_runtime() {  # docker, jinak rootový podman (kontejnery jiných uživatelů ne)
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then echo docker; return; fi
-  if command -v podman >/dev/null 2>&1; then echo podman; return; fi
-  return 1
+ct_runtimes() {  # 1.13.1: Docker i rootový Podman (oba, když běží oba); rootless Podman jiných uživatelů ne
+  local found=1
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then echo docker; found=0; fi
+  if command -v podman >/dev/null 2>&1 && [ "$(readlink -f "$(command -v podman)")" != "$(readlink -f "$(command -v docker 2>/dev/null || echo /nonexistent)")" ]; then
+    echo podman; found=0  # podman-docker: `docker` je jen odkaz na podman – jednou
+  fi
+  return "$found"
 }
 
 ct_id_ok() { [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]; }
@@ -604,11 +611,117 @@ urlenc() {  # bajt po bajtu, jen nerezervované znaky beze změny
   printf '%s' "$out"
 }
 
-# Běžící kontejnery -> "<počet> <sha256:id>" na řádek (jen ověřená ID, nejvýš CT_MAX_IMAGES)
-ct_images() {  # $1 = runtime
-  "$1" ps --no-trunc --format '{{.ImageID}}' 2>/dev/null | awk '
-    { id = $0; if (id ~ /^[0-9a-f]{64}$/) id = "sha256:" id; if (id ~ /^sha256:[0-9a-f]{64}$/) n[id]++ }
-    END { for (i in n) print n[i], i }' | sort -k2 | head -n "$CT_MAX_IMAGES"
+# 1.13.1 (#622): kontejnery přes `ps -q` + `inspect` (Docker v `ps --format` pole .ImageID nemá – šablona selhala,
+# chyba šla do /dev/null a agent hlásil vždy 0 image). Řádek na kontejner, pole oddělená tabulátorem:
+# runtime, ID, název, image (sha256), reference image, stav, od kdy, health, restart policy, porty, Compose projekt,
+# Compose služba, Kubernetes namespace / pod, Swarm stack / služba (jen text). Docker vykresluje inspect nad mapou
+# (chybějící klíč = chyba) – volitelná pole přes index; Podman nad strukturami Go (vlastní jména polí).
+CT_MAX_CONTAINERS=1000
+CT_LABELS='{{with .Config.Labels}}{{index . "com.docker.compose.project"}}	{{index . "com.docker.compose.service"}}	{{index . "io.kubernetes.pod.namespace"}}	{{index . "io.kubernetes.pod.name"}}	{{index . "com.docker.stack.namespace"}}	{{index . "com.docker.swarm.service.name"}}{{else}}					{{end}}'
+# shellcheck disable=SC2016  # šablony Go ({{…}}, $p / $b jsou proměnné šablony, ne shellu)
+CT_FMT_DOCKER='{{.Id}}	{{.Name}}	{{.Image}}	{{.Config.Image}}	{{.State.Status}}	{{.State.StartedAt}}	{{with index .State "Health"}}{{.Status}}{{end}}	{{with index .HostConfig "RestartPolicy"}}{{.Name}}{{end}}	{{with index .NetworkSettings "Ports"}}{{range $p, $b := .}}{{if $b}}{{range $b}}{{.HostIp}}:{{.HostPort}}->{{$p}} {{end}}{{else}}{{$p}} {{end}}{{end}}{{end}}	'"$CT_LABELS"
+# shellcheck disable=SC2016
+CT_FMT_PODMAN='{{.Id}}	{{.Name}}	{{.Image}}	{{.ImageName}}	{{.State.Status}}	{{.State.StartedAt}}	{{.State.Health.Status}}	{{.HostConfig.RestartPolicy.Name}}	{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{range $b}}{{.HostIP}}:{{.HostPort}}->{{$p}} {{end}}{{else}}{{$p}} {{end}}{{end}}	'"$CT_LABELS"
+CT_FMT_MIN='{{.Id}}	{{.Name}}	{{.Image}}'  # nouzově (starší runtime, jiná pole): aspoň kontejner a jeho image
+
+ct_err() { head -n 1 "$1" 2>/dev/null | tr -d '\r' | cut -c1-200; }
+
+# $1 = runtime -> řádky kontejnerů (viz výše); chyba runtime se vypíše a vrátí nenulový kód (nikdy „0 image“)
+ct_containers() {
+  local rt="$1" all=() ids fmt out err
+  [ -r "$CONF" ] && [ "$(conf CONTAINERS)" = all ] && all=(-a)
+  err="$(mktemp)"; CT_CLEANUP+=("$err")
+  if ! ids="$("$rt" ps -q --no-trunc "${all[@]}" 2>"$err")"; then
+    echo "nightwarden-agent: containers: $rt ps failed: $(ct_err "$err")" >&2; return 1
+  fi
+  ids="$(printf '%s\n' "$ids" | grep -E '^[0-9a-f]{12,64}$' | head -n "$CT_MAX_CONTAINERS" || true)"
+  [ -n "$ids" ] || return 0
+  [ "$rt" = podman ] && fmt="$CT_FMT_PODMAN" || fmt="$CT_FMT_DOCKER"
+  # shellcheck disable=SC2086  # ID jsou ověřené hex řetězce (grep výše), dělení na argumenty je záměr
+  if ! out="$("$rt" inspect --type container --format "$fmt" $ids 2>"$err")"; then
+    echo "nightwarden-agent: containers: $rt inspect (details) failed: $(ct_err "$err"), using a minimal format" >&2
+    # shellcheck disable=SC2086
+    if ! out="$("$rt" inspect --type container --format "$CT_FMT_MIN" $ids 2>"$err")"; then
+      echo "nightwarden-agent: containers: $rt inspect failed: $(ct_err "$err")" >&2; return 1
+    fi
+  fi
+  printf '%s\n' "$out" | awk -F '\t' -v OFS='\t' -v rt="$rt" '
+    NF < 3 { next }
+    { id = $3; if (id ~ /^[0-9a-f]{64}$/) id = "sha256:" id
+      if (id !~ /^sha256:[0-9a-f]{64}$/ || $1 !~ /^[0-9a-f]{64}$/) next
+      name = $2; sub(/^\//, "", name)
+      printf "%s\t%s\t%s\t%s", rt, $1, name, id
+      for (i = 4; i <= 15; i++) { v = (i <= NF ? $i : ""); if (v == "<no value>") v = ""; printf "\t%s", v }
+      printf "\n" }'
+}
+
+ct_rootless_note() {  # rootless Podman jiných uživatelů nečteme (museli bychom spouštět podman jako ten uživatel)
+  local d u
+  for d in "${ROOT}"/home/*/.local/share/containers/storage/overlay-containers; do
+    [ -d "$d" ] || continue
+    u="${d#"${ROOT}"/home/}"; u="${u%%/*}"
+    [ -n "$(find "$d" -mindepth 1 -maxdepth 1 ! -name 'containers.json*' -print -quit 2>/dev/null)" ] || continue
+    echo "nightwarden-agent: containers: rootless Podman of user $u not read (would need to run podman as that user), skipped"
+  done
+  return 0
+}
+
+# Kontejnery -> "<počet kontejnerů> <sha256:id> <runtime>" na image (jen ověřená ID, nejvýš CT_MAX_IMAGES)
+ct_images() {  # $1 = soubor s řádky kontejnerů
+  awk -F '\t' '{ k = $4 " " $1; n[k]++ } END { for (k in n) print n[k], k }' "$1" | sort -k2 | head -n "$CT_MAX_IMAGES"
+}
+
+# Seznam pro server: {"images": [...], "containers": [...]} (porty, Compose, stav; hodnoty jen přes jstr)
+ct_listing() {  # $1 = runtime pro tagy podle image (soubor list), $2 = soubor kontejnerů
+  local list="$1" cts="$2" n id rt first f
+  printf '{"images":['
+  first=1
+  while read -r n id rt; do
+    ct_id_ok "$id" || continue
+    [ -n "$first" ] || printf ','
+    first=""
+    printf '{"digest":"%s","containers":%d,"tags":[' "$id" "$n"
+    ct_tags "$rt" "$id" | { t1=1; while IFS= read -r tag; do [ -n "$t1" ] || printf ','; t1=""; jstr "$tag"; done; }
+    printf ']}'
+  done <"$list"
+  printf '],"containers":['
+  first=1
+  # oddělovač \037 místo tabulátoru: tabulátor je pro read bílý znak a prázdná pole (health…) by se slila
+  while IFS=$'\037' read -r -a f; do
+    [ "${#f[@]}" -ge 4 ] || continue
+    [ -n "$first" ] || printf ','
+    first=""
+    printf '{"runtime":%s,"id":%s,"name":%s,"image":%s,"ref":%s,"state":%s,"started":%s,"health":%s,"restart":%s,"ports":%s,"compose_project":%s,"compose_service":%s,"k8s_namespace":%s,"k8s_pod":%s,"swarm_stack":%s,"swarm_service":%s}' \
+      "$(jstr "${f[0]}")" "$(jstr "${f[1]}")" "$(jstr "${f[2]}")" "$(jstr "${f[3]}")" "$(jstr "${f[4]:-}")" \
+      "$(jstr "${f[5]:-}")" "$(jstr "${f[6]:-}")" "$(jstr "${f[7]:-}")" "$(jstr "${f[8]:-}")" "$(jstr "${f[9]:-}")" \
+      "$(jstr "${f[10]:-}")" "$(jstr "${f[11]:-}")" "$(jstr "${f[12]:-}")" "$(jstr "${f[13]:-}")" \
+      "$(jstr "${f[14]:-}")" "$(jstr "${f[15]:-}")"
+  done < <(tr '\t' '\037' <"$cts")
+  printf ']}'
+}
+
+# Objevení na všech runtime do $1/cts a $1/list; 1 = žádný runtime nebo chyba (nic se neposílá – server by jinak
+# odpojil všechny image)
+ct_discover() {  # $1 = pracovní složka
+  local w="$1" rts rt failed=0
+  rts="$(ct_runtimes)" || { echo "nightwarden-agent: containers: no docker / podman found"; return 1; }
+  : >"$w/cts"
+  for rt in $rts; do
+    ct_containers "$rt" >>"$w/cts" || failed=1
+  done
+  ct_rootless_note
+  [ "$failed" = 0 ] || return 2
+  ct_images "$w/cts" >"$w/list"
+}
+
+containers_payload() {  # `payload --containers`: co by se poslalo (nic neodešle, nic nečte z vrstev)
+  local w rc=0
+  CT_CLEANUP=()
+  trap ct_cleanup EXIT
+  w="$(mktemp -d)"; CT_CLEANUP+=("$w")
+  ct_discover "$w" >&2 || rc=$?
+  [ "$rc" = 0 ] || return 1
+  ct_listing "$w/list" "$w/cts"; echo
 }
 
 ct_tags() {  # $1 = runtime, $2 = ověřené ID -> tagy po řádcích (data, ne příkazy)
@@ -721,31 +834,27 @@ ct_post() {  # $1 = cesta API (+ query), $2 = soubor s tělem, $3 = soubor pro o
 }
 
 containers_send() {
-  local rt w n id first q code sent=0 skipped=0 size need_kb deadline rc
-  rt="$(ct_runtime)" || { echo "nightwarden-agent: containers: no docker / podman found"; return 0; }
+  local rt w n id q code sent=0 skipped=0 size need_kb deadline rc
+  command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || { echo "nightwarden-agent: containers: no docker / podman found"; return 0; }
   ct_lock || { echo "nightwarden-agent: containers: another run is in progress, skipped"; return 0; }
   trap ct_cleanup EXIT  # jediný trap (podshell, viz send) hned po zámku: zámek mkdir i pracovní složka
   deadline=$(( $(date +%s) + CT_BUDGET ))
   w="$(ct_workdir)" || { echo "nightwarden-agent: containers: cannot create a work directory" >&2; return 0; }
   CT_CLEANUP+=("$w")
-  ct_images "$rt" >"$w/list"
-  { printf '{"images":['
-    first=1
-    while read -r n id; do
-      ct_id_ok "$id" || continue
-      [ -n "$first" ] || printf ','
-      first=""
-      printf '{"digest":"%s","containers":%d,"tags":[' "$id" "$n"
-      ct_tags "$rt" "$id" | { t1=1; while IFS= read -r tag; do [ -n "$t1" ] || printf ','; t1=""; jstr "$tag"; done; }
-      printf ']}'
-    done <"$w/list"
-    printf ']}'; } >"$w/images.json"
+  rc=0
+  ct_discover "$w" || rc=$?
+  if [ "$rc" != 0 ]; then  # chyba runtime: nic neposílat (prázdný seznam by na serveru odpojil všechny image)
+    [ "$rc" = 1 ] || echo "nightwarden-agent: containers: not reported this run (see the error above)" >&2
+    return 0
+  fi
+  ct_listing "$w/list" "$w/cts" >"$w/images.json"
   code="$(ct_post /api/v1/agent/containers "$w/images.json" "$w/resp")"
   case "$code" in 2??) ;; *) echo "nightwarden-agent: containers: server answered HTTP $code: $(cat "$w/resp")" >&2; return 0 ;; esac
   for id in $(grep -o 'sha256:[0-9a-f]\{64\}' "$w/resp" | sort -u | head -n "$CT_MAX_IMAGES"); do
     ct_id_ok "$id" || continue
-    n="$(awk -v id="$id" '$2 == id { print $1 }' "$w/list")"
-    [ -n "$n" ] || continue  # server smí žádat jen o image z našeho seznamu
+    n="$(awk -v id="$id" '$2 == id { print $1; exit }' "$w/list")"
+    rt="$(awk -v id="$id" '$2 == id { print $3; exit }' "$w/list")"
+    [ -n "$n" ] && [ -n "$rt" ] || continue  # server smí žádat jen o image z našeho seznamu
     if [ "$(date +%s)" -ge "$deadline" ]; then  # zbytek v příštím běhu (server ho vrátí v need znovu)
       echo "nightwarden-agent: containers: time budget ($CT_BUDGET s) used, the rest next run"; break
     fi
@@ -775,7 +884,7 @@ containers_send() {
       *) echo "nightwarden-agent: containers: ${id:7:12}: server answered HTTP $code: $(cat "$w/resp")" >&2 ;;
     esac
   done
-  echo "nightwarden-agent: containers: $(wc -l <"$w/list") images running, $sent SBOM sent, $skipped skipped"
+  echo "nightwarden-agent: containers: $(wc -l <"$w/cts") containers, $(wc -l <"$w/list") images, $sent SBOM sent, $skipped skipped"
   rm -rf "$w"
 }
 
@@ -993,6 +1102,7 @@ configure_agent() {
     case "$1" in
       --interval) interval="${2:-}"; shift 2 ;;
       --containers) containers=1; shift ;;
+      --containers=all) containers=all; shift ;;  # 1.13.1: i zastavené kontejnery
       --no-containers) containers=0; shift ;;
       *) die "unknown option $1" ;;
     esac
@@ -1002,8 +1112,11 @@ configure_agent() {
   [ -n "$interval" ] || [ -n "$containers" ] || die "nothing to change: use --interval or --containers / --no-containers"
   if [ -n "$containers" ]; then
     set_conf CONTAINERS "$containers"
-    if [ "$containers" = 1 ]; then echo "nightwarden-agent: containers on (Docker / Podman images in the next report)"
-    else echo "nightwarden-agent: containers off"; fi
+    case "$containers" in
+      1) echo "nightwarden-agent: containers on (running Docker / Podman containers in the next report)" ;;
+      all) echo "nightwarden-agent: containers on, including stopped ones (Docker / Podman, next report)" ;;
+      *) echo "nightwarden-agent: containers off" ;;
+    esac
     [ -n "$interval" ] || return 0
   fi
   valid_interval "$interval" || die "--interval must be one of: $INTERVALS"
@@ -1168,7 +1281,7 @@ uninstall_agent() {
 
 case "${1:-}" in
   run) shift; run_cmd "$@" ;;
-  payload) payload ;;
+  payload) if [ "${2:-}" = --containers ]; then containers_payload; else payload; fi ;;
   install) shift; install_agent "$@" ;;
   configure) shift; configure_agent "$@" ;;
   update) shift; update_agent "$@" ;;
