@@ -14,10 +14,11 @@
 #   Četnost (1.3.0):    sudo nightwarden-agent configure --interval 12h   (změní plánování, konfigurace zůstane)
 #   Kontejnery (1.7.0): sudo nightwarden-agent configure --containers     (--no-containers vypne; výchozí vypnuto)
 #                       --containers=all i zastavené kontejnery (1.13.1, výchozí jen běžící)
+#                       obsah obrazů (1.13.2): jen čtení souborů běžícího kontejneru (/proc/<pid>/root), nic se
+#                       nekopíruje; --containers-copy povolí dočasnou kopii obrazu na disku (image save, syft, trivy)
+#                       pro obrazy bez běžícího kontejneru, --containers-max-gb N její limit (výchozí 2)
 #                       co by se poslalo: nightwarden-agent payload --containers   (kontejnery, porty, Compose; nic neodešle)
-#                       Docker / rootový Podman: jen čtení (ps, inspect, image inspect, image save), žádné exec / run / pull.
-#                       Obsah image přes syft nebo trivy, jsou-li na stroji (agent nic nestahuje), jinak balíčky
-#                       dpkg / apk přečtené z vrstev image bez spuštění kontejneru (RPM image jen se syft / trivy).
+#                       Docker / rootový Podman: jen čtení (ps, inspect, image inspect), žádné exec / run / pull.
 #   Ruční odeslání:     sudo nightwarden-agent run
 #   Aktualizace:        sudo nightwarden-agent update   (stáhne agenta ze serveru z konfigurace, atomicky nahradí)
 #                       sudo nightwarden-agent update --sha256 <hash>   (#210: jen se shodným SHA-256, např. z Release)
@@ -34,7 +35,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.13.1"
+AGENT_VERSION="1.13.2"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -549,17 +550,25 @@ CT_MAX_BYTES=$((2 * 1024 * 1024 * 1024))   # větší image se přeskočí (revi
 CT_BUDGET="${PCVE_CT_BUDGET:-900}"         # celkový čas na SBOM v jednom běhu (15 min); zbytek příště (server vrátí need)
 CT_LOCK="${ROOT}/run/nightwarden-agent-containers.lock"
 
-ct_workdir() {  # pracovní složka mimo /tmp (často tmpfs = RAM): WORKDIR z konfigurace, jinak /var/tmp
+ct_workdir() {  # pracovní složka mimo /tmp (často tmpfs = RAM): WORKDIR z konfigurace, jinak stav agenta /var/lib/nightwarden-agent
   local d
   d="$(conf WORKDIR 2>/dev/null || true)"
-  [[ -n "$d" && -d "$d" ]] || d=/var/tmp
+  if [[ -z "$d" || ! -d "$d" ]]; then  # #622: vlastní stav agenta (malé soubory metadat), ne /tmp
+    d="${ROOT}/var/lib/nightwarden-agent"
+    { mkdir -p "$d" && chmod 0700 "$d"; } 2>/dev/null || d=/var/tmp
+  fi
   mktemp -d "$d/nightwarden-ct.XXXXXX"
 }
 
 ct_free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 + 0 }'; }
 
 CT_CLEANUP=()  # 1.7.1: vše k úklidu po běhu kontejnerů (pracovní složka, zámek mkdir) – JEDEN trap (review #417)
-ct_cleanup() { local d; for d in "${CT_CLEANUP[@]}"; do rm -rf -- "$d"; done; }
+ct_summary() {  # #622: shrnutí běhu vždy (i když se něco přeskočí nebo běh skončí dřív)
+  [ -n "${CT_SUMMARY:-}" ] || return 0
+  echo "nightwarden-agent: containers: $CT_SUMMARY, ${CT_SENT:-0} SBOM sent, ${CT_SKIPPED:-0} skipped"
+  CT_SUMMARY=""
+}
+ct_cleanup() { local d; ct_summary || true; for d in "${CT_CLEANUP[@]}"; do rm -rf -- "$d"; done; }
 
 ct_lock() {  # jeden běh kontejnerů najednou (timer + ruční run); podshell drží zámek do konce
   if [[ -z "${PCVE_NO_FLOCK:-}" ]] && command -v flock >/dev/null 2>&1; then  # PCVE_NO_FLOCK jen testy
@@ -734,13 +743,104 @@ ct_size() {  # $1 = runtime, $2 = ověřené ID -> velikost v bajtech (neznámá
   [[ "$n" =~ ^[0-9]{1,15}$ ]] && echo "$n" || echo 0
 }
 
-# OS balíčky z vrstev image bez spuštění kontejneru: `image save` -> manifest.json -> vrstvy v pořadí; z každé jen
-# os-release a databáze dpkg / apk (nejvyšší vrstva vyhrává, whiteout .wh. maže). Výstup = CycloneDX JSON.
-ct_layers_sbom() {  # $1 = runtime, $2 = ověřené ID, $3 = pracovní složka
-  local rt="$1" id="$2" w="$3" layer f members list osid osver
-  local files="etc/os-release usr/lib/os-release var/lib/dpkg/status lib/apk/db/installed"
-  # jen GNU tar: busybox tar (Alpine hostitel) neumí spolehlivě --no-same-owner / --no-same-permissions ani vybírat
-  # jednotlivé soubory ze vrstvy – raději žádná data než chybná (review #417)
+# Obsah image z vrstev bez spuštění kontejneru: `image save` -> manifest.json -> vrstvy v pořadí, skládané jako
+# overlay (whiteout `.wh.<jméno>` maže, `.wh..wh..opq` vyprázdní složku, vyšší vrstva vyhrává). 1.13.2 (#622):
+# kromě dpkg / apk i RPM (databázi čte `rpm` hostitele pod uživatelem nobody, je-li), distroless (dpkg status.d)
+# a aplikační balíčky jen ze souborů – pip dist-info, npm package.json v node_modules, gem specifications,
+# composer installed.json; nic z image se nespouští. Z vrstvy se rozbalí jen vybrané soubory do mezisložky a do
+# stromu se přesunou jen obyčejné soubory (symlink z image by vedl na soubor hostitele). Výstup = CycloneDX JSON.
+CT_SELECT='^(etc/os-release|usr/lib/os-release|var/lib/dpkg/status|var/lib/dpkg/status\.d/[^/]+|lib/apk/db/installed|(var/lib/rpm|usr/lib/sysimage/rpm)/(rpmdb\.sqlite|Packages|Packages\.db))$|/site-packages/[^/]+\.dist-info/(METADATA|INSTALLER)$|(^|/)node_modules/(@[^/]+/)?[^/@.][^/]*/package\.json$|(^|/)specifications/[^/]+\.gemspec$|(^|/)vendor/composer/installed\.json$'
+CT_MAX_FILES=50000  # vybraných souborů na vrstvu
+
+ct_merge_layer() {  # $1 = vrstva (tar), $2 = strom image (<pracovní složka>/fs), $3 = mezisložka
+  local layer="$1" fs="${2:?}" st="${3:?}" p dir base
+  # strom je vždy podsložka fs pracovní složky agenta – nikdy nic jiného (mazání níže jen uvnitř)
+  [[ "$fs" == */fs ]] && [ -d "$fs" ] && [ ! -L "$fs" ] || return 3
+  tar -tf "$layer" 2>/dev/null >"$st.names" || return 3
+  # whiteouty dřív než soubory vrstvy (platí pro nižší vrstvy); jen bezpečné relativní cesty
+  sed 's#^\./##' "$st.names" | grep -E '(^|/)\.wh\.' | while IFS= read -r p; do
+    [[ "$p" != /* ]] && [[ "/$p/" != */../* ]] || continue
+    dir="${p%/*}"; [ "$dir" = "$p" ] && dir=""
+    base="${p##*/}"
+    if [ "$base" = .wh..wh..opq ]; then
+      [ -d "${fs:?}/$dir" ] && find "${fs:?}/$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    else
+      base="${base#.wh.}"
+      [ -n "$base" ] && [ "$base" != . ] && [ "$base" != .. ] && rm -rf -- "${fs:?}/${dir:+$dir/}$base"
+    fi
+  done
+  awk -v re="$CT_SELECT" '{ n = $0; sub(/^\.\//, "", n); if (n ~ re && n !~ /(^|\/)\.\.(\/|$)/ && n !~ /^\//) print }' \
+    "$st.names" | head -n "$CT_MAX_FILES" >"$st.sel"
+  [ -s "$st.sel" ] || return 0
+  mkdir -p "$st"
+  tar -xf "$layer" -C "$st" --no-same-owner --no-same-permissions --no-wildcards -T "$st.sel" 2>/dev/null || true
+  (cd "$st" && find . -type f -print) | sed 's#^\./##' | while IFS= read -r p; do
+    dir="${p%/*}"; [ "$dir" = "$p" ] && dir="."
+    mkdir -p -- "${fs:?}/$dir" && mv -f -- "$st/$p" "${fs:?}/$p"
+  done
+  find "$st" -mindepth 1 -delete 2>/dev/null || true
+}
+
+ct_rpm_list() {  # $1 = strom image -> "jméno<TAB><TAB>verze" (s epochou jako agent na hostiteli); 5 = rpm chybí / nečte
+  local fs="$1" d db="" q out pre=() rc backend
+  for d in usr/lib/sysimage/rpm var/lib/rpm; do
+    if [ -f "$fs/$d/rpmdb.sqlite" ] || [ -f "$fs/$d/Packages" ] || [ -f "$fs/$d/Packages.db" ]; then db="$fs/$d"; break; fi
+  done
+  [ -n "$db" ] || return 1
+  command -v rpm >/dev/null 2>&1 || return 5
+  q="$(mktemp -d)"; CT_CLEANUP+=("$q")
+  cp -- "$db"/* "$q/" 2>/dev/null || return 5
+  # databáze z image je cizí vstup: jako root ji rpm čte pod uživatelem nobody (setpriv), vždy s časovým limitem
+  if [ "$(id -u)" = 0 ] && command -v setpriv >/dev/null 2>&1; then
+    chown -R 65534:65534 "$q" && pre=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+  fi
+  local qf='%{NAME}\t\t%|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\n'
+  for backend in "" bdb_ro; do  # starší image (RHEL 7 / 8): Berkeley DB, novější rpm ji čte jen přes bdb_ro
+    rc=0
+    if [ -n "$backend" ]; then
+      out="$(timeout "$CT_TIMEOUT" "${pre[@]}" rpm --dbpath "$q" --define "_db_backend $backend" -qa --qf "$qf" 2>/dev/null)" || rc=$?
+    else
+      out="$(timeout "$CT_TIMEOUT" "${pre[@]}" rpm --dbpath "$q" -qa --qf "$qf" 2>/dev/null)" || rc=$?
+    fi
+    if [ "$rc" = 0 ] && [ -n "$out" ]; then
+      printf '%s\n' "$out" | awk -F '\t' 'NF >= 3 && $1 != "gpg-pubkey"'
+      return 0
+    fi
+  done
+  return 5
+}
+
+ct_lang_list() {  # $1 = strom image -> "jméno<TAB><TAB>verze<TAB>typ" (pypi / npm / gem / composer), jen soubory
+  local fs="$1" m inst p rel name ver f
+  find "$fs" -path '*/site-packages/*.dist-info/METADATA' -type f 2>/dev/null | head -n "$LANG_MAX" | while IFS= read -r m; do
+    inst="$(head -c 64 "${m%/METADATA}/INSTALLER" 2>/dev/null | head -n1 | tr -d '\r')"
+    case "$inst" in pip|uv|poetry) ;; *) continue ;; esac  # balíčky distribuce (bez INSTALLER / debian) jsou v OS
+    head -n 40 "$m" | awk -F ': ' '$1 == "Name" && n == "" { n = $2 } $1 == "Version" && v == "" { v = $2 }
+      END { gsub(/\r/, "", n); gsub(/\r/, "", v); if (n != "" && v != "") print tolower(n) "\t\t" v "\tpypi" }'
+  done
+  find "$fs" -path '*/node_modules/*' -name package.json -type f 2>/dev/null | head -n "$LANG_MAX" | while IFS= read -r p; do
+    rel="${p%/package.json}"; name="${rel##*/node_modules/}"
+    [[ "$name" =~ ^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+    ver="$(head -c 65536 "$p" | tr '\n' ' ' | sed -n 's/^[^{]*{.*"version"[[:space:]]*:[[:space:]]*"\([0-9][^"]*\)".*$/\1/p' | head -n1)"
+    [ -n "$ver" ] && printf '%s\t\t%s\tnpm\n' "$name" "$ver"
+  done
+  find "$fs" -path '*/specifications/*.gemspec' -type f 2>/dev/null | head -n "$LANG_MAX" | sed 's#.*/##; s/\.gemspec$//' |
+    awk '{ if (match($0, /-[0-9]/)) { name = substr($0, 1, RSTART - 1); rest = substr($0, RSTART + 1)
+           split(rest, a, "-"); print name "\t\t" a[1] "\tgem" } }'
+  find "$fs" -path '*/vendor/composer/installed.json' -type f 2>/dev/null | head -n 20 | while IFS= read -r f; do
+    head -c 4194304 "$f" | awk '
+      /"name"[[:space:]]*:/ { if (match($0, /"name"[[:space:]]*:[[:space:]]*"[^"]+"/)) { s = substr($0, RSTART, RLENGTH)
+          sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s); name = s } }
+      /"version"[[:space:]]*:/ { if (name != "" && match($0, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+          s = substr($0, RSTART, RLENGTH); sub(/^"version"[[:space:]]*:[[:space:]]*"v?/, "", s); sub(/"$/, "", s)
+          if (name ~ /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/) print name "\t\t" s "\tcomposer"; name = "" } }'
+  done
+}
+
+ct_layers_sbom() {  # $1 = runtime, $2 = ověřené ID, $3 = pracovní složka; 0 = SBOM na stdout (jen s kopií)
+  local rt="$1" id="$2" w="$3" layer list
+  # jen GNU tar: busybox tar (Alpine hostitel) neumí spolehlivě --no-same-owner / --no-same-permissions ani -T
+  # – raději žádná data než chybná (review #417)
   tar --version 2>/dev/null | head -n 1 | grep -q 'GNU tar' || return 6
   mkdir -p "$w/fs" "$w/x"
   ct_slow "$rt" image save "$id" >"$w/img.tar" 2>/dev/null || return 3
@@ -751,64 +851,134 @@ ct_layers_sbom() {  # $1 = runtime, $2 = ověřené ID, $3 = pracovní složka
     # cesta vrstvy z manifestu jen jako bezpečný relativní název uvnitř archivu
     [[ "$layer" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$layer" != *..* ]] && [[ "$layer" != /* ]] || return 3
     tar -xf "$w/img.tar" -C "$w/x" -- "$layer" 2>/dev/null || return 3
-    members="$(tar -tf "$w/x/$layer" 2>/dev/null | sed 's#^\./##')" || { rm -f "$w/x/$layer"; return 3; }
-    for f in $files; do
-      local d="${f%/*}" b="${f##*/}"
-      if grep -qxF -e "$d/.wh.$b" -e "$d/.wh..wh..opq" <<<"$members"; then rm -f "$w/fs/$f"; fi
-      if grep -qxF -e "$f" -e "./$f" <<<"$members"; then
-        rm -f "$w/fs/$f"
-        tar -xf "$w/x/$layer" -C "$w/fs" --no-same-owner --no-same-permissions -- "$f" 2>/dev/null ||
-          tar -xf "$w/x/$layer" -C "$w/fs" --no-same-owner --no-same-permissions -- "./$f" 2>/dev/null || true
-      fi
-    done
+    ct_merge_layer "$w/x/$layer" "$w/fs" "$w/stage" || { rm -f "$w/x/$layer"; return 3; }
     rm -f "$w/x/$layer"
   done
   rm -f "$w/img.tar"
-  for f in $files; do  # jen obyčejné soubory uvnitř pracovní složky (symlink z image by vedl na soubor hostitele)
-    if [ -L "$w/fs/$f" ] || { [ -e "$w/fs/$f" ] && [ ! -f "$w/fs/$f" ]; }; then rm -f "$w/fs/$f"; fi
-  done
+  ct_fs_sbom "$w" "$id"
+}
+
+# Strom vybraných souborů obrazu ($1/fs – ze čtení kontejneru nebo z vrstev kopie) -> CycloneDX na stdout; 4 = nic
+ct_fs_sbom() {  # $1 = pracovní složka, $2 = ověřené ID (jen do hlášek)
+  local w="$1" id="$2" osid osver f n rc
   f="$w/fs/etc/os-release"; [ -f "$f" ] || f="$w/fs/usr/lib/os-release"
   osid="$( [ -f "$f" ] && sed -n 's/^ID="\{0,1\}\([a-z0-9._-]*\)"\{0,1\}$/\1/p' "$f" | head -n 1)"
   osver="$( [ -f "$f" ] && sed -n 's/^VERSION_ID="\{0,1\}\([A-Za-z0-9._-]*\)"\{0,1\}$/\1/p' "$f" | head -n 1)"
-  if [ -f "$w/fs/var/lib/dpkg/status" ]; then
+  : >"$w/pkgs.tsv"
+  if [ -f "$w/fs/var/lib/dpkg/status" ] || [ -d "$w/fs/var/lib/dpkg/status.d" ]; then
+    { if [ -f "$w/fs/var/lib/dpkg/status" ]; then cat "$w/fs/var/lib/dpkg/status"; echo; fi
+      for f in "$w/fs/var/lib/dpkg/status.d"/*; do if [ -f "$f" ]; then cat "$f"; echo; fi; done; } |
     awk -v RS= -F '\n' '{ name = ver = src = ""; ok = 0
         for (i = 1; i <= NF; i++) {
           if ($i ~ /^Package: /) name = substr($i, 10)
           else if ($i ~ /^Version: /) ver = substr($i, 10)
           else if ($i ~ /^Source: /) { src = substr($i, 9); sub(/ .*/, "", src) }
-          else if ($i ~ /^Status: .* installed$/) ok = 1 }
-        if (ok && name != "" && ver != "") print name "\t" src "\t" ver }' "$w/fs/var/lib/dpkg/status" |
-      ct_cyclonedx deb "${osid:-debian}" "$osver"
+          else if ($i ~ /^Status: .* installed$/) ok = 1
+          else if ($i ~ /^Status: /) ok = -1 }
+        # distroless status.d: záznamy bez Status = nainstalované
+        if (ok >= 0 && name != "" && ver != "" && !seen[name]++) print name "\t" src "\t" ver "\tdeb" }' >>"$w/pkgs.tsv"
+    [ -n "$osid" ] || osid=debian
   elif [ -f "$w/fs/lib/apk/db/installed" ]; then
     awk -v RS= -F '\n' '{ name = ver = src = ""
         for (i = 1; i <= NF; i++) {
           if ($i ~ /^P:/) name = substr($i, 3); else if ($i ~ /^V:/) ver = substr($i, 3)
           else if ($i ~ /^o:/) src = substr($i, 3) }
-        if (name != "" && ver != "") print name "\t" src "\t" ver }' "$w/fs/lib/apk/db/installed" |
-      ct_cyclonedx apk "${osid:-alpine}" "$osver"
+        if (name != "" && ver != "") print name "\t" src "\t" ver "\tapk" }' "$w/fs/lib/apk/db/installed" >>"$w/pkgs.tsv"
+    [ -n "$osid" ] || osid=alpine
   else
-    return 4  # RPM nebo bez správce balíčků: jen se syft / trivy
+    rc=0; ct_rpm_list "$w/fs" >"$w/rpm.tsv" || rc=$?
+    case "$rc" in
+      0) awk -F '\t' -v OFS='\t' '{ print $1, "", $3, "rpm" }' "$w/rpm.tsv" >>"$w/pkgs.tsv" ;;
+      5) echo "nightwarden-agent: containers: ${id:7:12}: RPM image – OS packages need rpm on this machine (or syft / trivy); application packages only" >&2 ;;
+    esac
   fi
+  ct_lang_list "$w/fs" | head -n "$LANG_MAX" >>"$w/pkgs.tsv"
+  n="$(grep -c . "$w/pkgs.tsv" || true)"
+  [ "${n:-0}" -gt 0 ] || return 4  # nic: jen se syft / trivy
+  ct_cyclonedx "$osid" "$osver" <"$w/pkgs.tsv"
 }
 
-# TSV "jméno<TAB>zdroj<TAB>verze" -> CycloneDX 1.5 s purl pkg:<typ>/<distro>/<jméno>@<verze>?distro=<id>-<verze>
-ct_cyclonedx() {  # $1 = deb / apk, $2 = ID distribuce, $3 = VERSION_ID
-  awk -F '\t' -v t="$1" -v os="$2" -v ver="$3" -v agent="$AGENT_VERSION" '
+# stdin TSV "jméno<TAB>zdroj<TAB>verze<TAB>typ" -> CycloneDX 1.5. OS balíčky (deb / apk / rpm) s purl
+# pkg:<typ>/<distro>/<jméno>@<verze>?distro=<id>-<verze>, aplikační (pypi / npm / gem / composer) pkg:<typ>/<jméno>@<verze>;
+# známé os-release = komponenta operating-system (server z ní určí OS image; bez ní „OS neznámý“, distroless / scratch)
+ct_cyclonedx() {  # $1 = ID distribuce (prázdné = neznámý OS), $2 = VERSION_ID
+  awk -F '\t' -v os="$1" -v ver="$2" -v agent="$AGENT_VERSION" '
     function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\001-\037\177]/, "", s); return s }
     function pe(s,   out, i, c) { out = ""; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1)
         out = out (c ~ /[A-Za-z0-9._~+:-]/ ? c : sprintf("%%%02X", ord[c])) } return out }
+    function path(s,   parts, k, j, out) { k = split(s, parts, "/"); out = ""
+        for (j = 1; j <= k; j++) out = out (j > 1 ? "/" : "") pe(parts[j]); return out }
     BEGIN { ORS = ""; for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
-      print "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"metadata\":{\"tools\":[{\"name\":\"nightwarden-agent\",\"version\":\"" agent "\"}]},\"components\":["; n = 0 }
-    $1 != "" && $3 != "" { if (n++) print ","
-      q = (ver != "" ? "?distro=" pe(os "-" ver) : "")
-      if ($2 != "" && $2 != $1) q = q (q == "" ? "?" : "&") "upstream=" pe($2)
-      print "{\"type\":\"library\",\"name\":\"" esc($1) "\",\"version\":\"" esc($3) "\",\"purl\":\"pkg:" t "/" pe(os) "/" pe($1) "@" pe($3) q "\"}" }
+      print "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"metadata\":{\"tools\":[{\"name\":\"nightwarden-agent\",\"version\":\"" agent "\"}]},\"components\":["; n = 0
+      if (os != "") { print "{\"type\":\"operating-system\",\"name\":\"" esc(os) "\",\"version\":\"" esc(ver) "\"}"; n = 1 } }
+    $1 != "" && $3 != "" && $4 != "" { t = $4
+      if (t == "deb" || t == "apk" || t == "rpm") {
+        if (os == "") next
+        q = (ver != "" ? "?distro=" pe(os "-" ver) : "")
+        if (t != "rpm" && $2 != "" && $2 != $1) q = q (q == "" ? "?" : "&") "upstream=" pe($2)
+        purl = "pkg:" t "/" pe(os) "/" pe($1) "@" pe($3) q
+      } else if (t == "npm" || t == "composer") purl = "pkg:" t "/" path($1) "@" pe($3)
+      else if (t == "pypi" || t == "gem") purl = "pkg:" t "/" pe($1) "@" pe($3)
+      else next
+      if (n++) print ","
+      print "{\"type\":\"library\",\"name\":\"" esc($1) "\",\"version\":\"" esc($3) "\",\"purl\":\"" purl "\"}" }
     END { print "]}\n" }'
 }
 
-ct_sbom() {  # $1 = runtime, $2 = ověřené ID, $3 = výstupní soubor; 0 = SBOM hotový
+# 1.13.2 (#622): agent obrazy jen ČTE – výchozí je čtení souborů přímo z kořene běžícího
+# kontejneru přes /proc/<pid>/root (vrstvy skládá jádro, funguje pro overlay2, snapshoty containerd i Podman).
+# Z něj se do pracovní složky agenta zkopírují jen vybrané malé soubory metadat (os-release, databáze balíčků,
+# METADATA / package.json…), s limitem počtu a velikosti. Bezpečnost: find -xdev (jen souborový systém kontejneru,
+# ne svazky, /proc, /sys), čte se jen obyčejný soubor, který po otevření leží na stejném zařízení jako kořen
+# kontejneru (symlink ven = jiné zařízení = přeskočit; kontrola i čtení na stejném otevřeném souboru), každé čtení
+# s časovým limitem, nice / ionice. Kopie obrazu (`image save`), syft a trivy jen s `configure --containers-copy`.
+CT_DIRECT_FILES=5000                 # vybraných souborů na kontejner
+CT_FILE_MAX=$((4 * 1024 * 1024))     # bajtů z jednoho souboru (databáze RPM bývá desítky MB – viz CT_RPM_MAX)
+CT_RPM_MAX=$((256 * 1024 * 1024))
+CT_DIRECT_TOTAL=$((512 * 1024 * 1024))
+CT_PROC="${PCVE_PROC:-/proc}"          # PCVE_PROC / PCVE_HOSTROOT jen pro testy
+CT_HOSTROOT="${PCVE_HOSTROOT:-/}"
+
+ct_read_file() {  # $1 = cesta pod /proc/<pid>/root, $2 = zařízení kořene, $3 = max bajtů -> obsah na stdout
+  timeout 20 bash -c 'exec 9<"$1" || exit 1
+    [ "$(stat -L -c "%d %F" /dev/fd/9 2>/dev/null)" = "$2 regular file" ] || exit 1
+    head -c "$3" <&9' _ "$1" "$2" "$3" 2>/dev/null
+}
+
+ct_direct_sbom() {  # $1 = runtime, $2 = ověřené ID obrazu, $3 = pracovní složka, $4 = soubor kontejnerů; 0 = SBOM
+  local rt="$1" id="$2" w="$3" cts="$4" cid pid root dev rel max total=0 sz
+  cid="$(awk -F '\t' -v id="$id" -v rt="$rt" '$1 == rt && $4 == id && $6 == "running" { print $2; exit }' "$cts")"
+  [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || return 7  # žádný běžící kontejner obrazu (zastavené jen s kopií)
+  pid="$("$rt" inspect --type container --format '{{.State.Pid}}' "$cid" 2>/dev/null | head -n 1)"
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$pid" != 1 ] || return 8
+  root="$CT_PROC/$pid/root"
+  dev="$(stat -L -c %d "$root/" 2>/dev/null)" || return 8
+  # kořen kontejneru na stejném zařízení jako kořen hostitele (privilegovaný / --rootfs /) = nečíst nic
+  [ -n "$dev" ] && [ "$dev" != "$(stat -c %d "$CT_HOSTROOT" 2>/dev/null)" ] || return 8
+  mkdir -p "$w/fs"
+  ct_slow find "$root/" -xdev \( -path "$root/proc" -o -path "$root/sys" -o -path "$root/dev" \) -prune \
+    -o -type f -printf '%P\n' 2>/dev/null |
+    awk -v re="$CT_SELECT" '$0 ~ re && $0 !~ /(^|\/)\.\.(\/|$)/' | head -n "$CT_DIRECT_FILES" >"$w/sel" || true
+  while IFS= read -r rel; do
+    case "$rel" in */*) mkdir -p -- "$w/fs/${rel%/*}" ;; esac
+    case "$rel" in */rpm/*) max="$CT_RPM_MAX" ;; *) max="$CT_FILE_MAX" ;; esac
+    ct_read_file "$root/$rel" "$dev" "$max" >"$w/fs/$rel" || { rm -f -- "$w/fs/$rel"; continue; }
+    sz="$(stat -c %s "$w/fs/$rel" 2>/dev/null || echo 0)"
+    total=$((total + sz))
+    [ "$total" -le "$CT_DIRECT_TOTAL" ] || break
+  done <"$w/sel"
+  ct_fs_sbom "$w" "$id"
+}
+
+ct_sbom() {  # $1 = runtime, $2 = ověřené ID, $3 = výstupní soubor, $4 = soubor kontejnerů, $5 = 1 = kopie povolená
   local rt="$1" id="$2" out="$3" w rc=0
   w="$(mktemp -d "${out%/*}/sbom.XXXXXX")"  # v pracovní složce běhu (ne /tmp); syft / trivy tam mají i TMPDIR
+  if [ "${5:-0}" != 1 ]; then
+    ct_direct_sbom "$rt" "$id" "$w" "$4" >"$out" || rc=$?
+    rm -rf -- "${w:?}"
+    [ "$rc" = 0 ] && [ -s "$out" ] || return "${rc/#0/5}"
+    return 0
+  fi
   if command -v syft >/dev/null 2>&1 &&
      TMPDIR="$w" ct_slow syft -q "$rt:$id" -o cyclonedx-json >"$out" 2>/dev/null && [ -s "$out" ]; then
     rm -rf "$w"; return 0; fi
@@ -834,7 +1004,11 @@ ct_post() {  # $1 = cesta API (+ query), $2 = soubor s tělem, $3 = soubor pro o
 }
 
 containers_send() {
-  local rt w n id q code sent=0 skipped=0 size need_kb deadline rc
+  local rt w n id q code size need_kb deadline rc copy=0 max_bytes="$CT_MAX_BYTES" gb
+  CT_SENT=0; CT_SKIPPED=0; CT_SUMMARY=""  # globální: shrnutí vypíše i úklid při nečekaném konci (#622)
+  [ "$(conf CONTAINERS_COPY 2>/dev/null || true)" = 1 ] && copy=1  # kopie obrazu jen na výslovné přání
+  gb="$(conf CONTAINERS_MAX_GB 2>/dev/null || true)"
+  [[ "$gb" =~ ^[1-9][0-9]?$ ]] && max_bytes=$((gb * 1024 * 1024 * 1024))
   command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || { echo "nightwarden-agent: containers: no docker / podman found"; return 0; }
   ct_lock || { echo "nightwarden-agent: containers: another run is in progress, skipped"; return 0; }
   trap ct_cleanup EXIT  # jediný trap (podshell, viz send) hned po zámku: zámek mkdir i pracovní složka
@@ -848,8 +1022,10 @@ containers_send() {
     return 0
   fi
   ct_listing "$w/list" "$w/cts" >"$w/images.json"
+  CT_SUMMARY="$(wc -l <"$w/cts") containers, $(wc -l <"$w/list") images"
   code="$(ct_post /api/v1/agent/containers "$w/images.json" "$w/resp")"
-  case "$code" in 2??) ;; *) echo "nightwarden-agent: containers: server answered HTTP $code: $(cat "$w/resp")" >&2; return 0 ;; esac
+  case "$code" in 2??) ;; *) echo "nightwarden-agent: containers: server answered HTTP $code: $(cat "$w/resp")" >&2
+                            CT_SUMMARY="$CT_SUMMARY (list not accepted)"; ct_summary; return 0 ;; esac
   for id in $(grep -o 'sha256:[0-9a-f]\{64\}' "$w/resp" | sort -u | head -n "$CT_MAX_IMAGES"); do
     ct_id_ok "$id" || continue
     n="$(awk -v id="$id" '$2 == id { print $1; exit }' "$w/list")"
@@ -858,33 +1034,38 @@ containers_send() {
     if [ "$(date +%s)" -ge "$deadline" ]; then  # zbytek v příštím běhu (server ho vrátí v need znovu)
       echo "nightwarden-agent: containers: time budget ($CT_BUDGET s) used, the rest next run"; break
     fi
-    size="$(ct_size "$rt" "$id")"
-    if [ "$size" -gt "$CT_MAX_BYTES" ]; then
-      echo "nightwarden-agent: containers: ${id:7:12} larger than 2 GB, skipped"; skipped=$((skipped + 1)); continue
-    fi
-    need_kb=$(( (size > 0 ? size : 256 * 1024 * 1024) * 2 / 1024 ))  # 2× velikost image (neznámá = 512 MB)
-    if [ "$(ct_free_kb "$w")" -lt "$need_kb" ]; then
-      echo "nightwarden-agent: containers: ${id:7:12}: not enough free space in ${w%/*} (need $((need_kb / 1024)) MB), skipped"
-      skipped=$((skipped + 1)); continue
+    if [ "$copy" = 1 ]; then  # jen s --containers-copy: dočasná kopie obrazu na disku (limit velikosti a místa)
+      size="$(ct_size "$rt" "$id")"
+      if [ "$size" -gt "$max_bytes" ]; then
+        echo "nightwarden-agent: containers: ${id:7:12} larger than $((max_bytes / 1024 / 1024 / 1024)) GB, skipped – raise it with configure --containers-max-gb, or install syft"
+        CT_SKIPPED=$((CT_SKIPPED + 1)); continue
+      fi
+      need_kb=$(( (size > 0 ? size : 256 * 1024 * 1024) * 2 / 1024 ))  # 2× velikost image (neznámá = 512 MB)
+      if [ "$(ct_free_kb "$w")" -lt "$need_kb" ]; then
+        echo "nightwarden-agent: containers: ${id:7:12}: not enough free space in ${w%/*} (need $((need_kb / 1024)) MB), skipped"
+        CT_SKIPPED=$((CT_SKIPPED + 1)); continue
+      fi
     fi
     rc=0
-    ct_sbom "$rt" "$id" "$w/sbom.json" || rc=$?
+    ct_sbom "$rt" "$id" "$w/sbom.json" "$w/cts" "$copy" || rc=$?
     if [ "$rc" != 0 ]; then
       case "$rc" in
         6) echo "nightwarden-agent: containers: ${id:7:12}: reading layers needs GNU tar (install tar, syft or trivy)" ;;
-        *) echo "nightwarden-agent: containers: ${id:7:12}: no package data (RPM image: install syft or trivy)" ;;
+        7) echo "nightwarden-agent: containers: ${id:7:12}: cannot read layers directly (no running container of this image), SBOM skipped – enable configure --containers-copy" ;;
+        8) echo "nightwarden-agent: containers: ${id:7:12}: cannot read the container's files directly ($rt), SBOM skipped – enable configure --containers-copy" ;;
+        *) echo "nightwarden-agent: containers: ${id:7:12}: no package data found in the image (other formats: configure --containers-copy with syft or trivy)" ;;
       esac
-      skipped=$((skipped + 1)); continue
+      CT_SKIPPED=$((CT_SKIPPED + 1)); continue
     fi
     q="?digest=$id&containers=$n"
     while IFS= read -r tag; do q="$q&tag=$(urlenc "$tag")"; done < <(ct_tags "$rt" "$id")
     code="$(ct_post "/api/v1/agent/containers/sbom$q" "$w/sbom.json" "$w/resp")"
     case "$code" in
-      2??) sent=$((sent + 1)) ;;
+      2??) CT_SENT=$((CT_SENT + 1)) ;;
       *) echo "nightwarden-agent: containers: ${id:7:12}: server answered HTTP $code: $(cat "$w/resp")" >&2 ;;
     esac
   done
-  echo "nightwarden-agent: containers: $(wc -l <"$w/cts") containers, $(wc -l <"$w/list") images, $sent SBOM sent, $skipped skipped"
+  ct_summary
   rm -rf "$w"
 }
 
@@ -1097,9 +1278,12 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers=""
+  local interval="" containers="" copy="" maxgb=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
+      --no-containers-copy) copy=0; shift ;;
+      --containers-max-gb) maxgb="${2:-}"; shift 2 ;;
       --interval) interval="${2:-}"; shift 2 ;;
       --containers) containers=1; shift ;;
       --containers=all) containers=all; shift ;;  # 1.13.1: i zastavené kontejnery
@@ -1109,7 +1293,20 @@ configure_agent() {
   done
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
-  [ -n "$interval" ] || [ -n "$containers" ] || die "nothing to change: use --interval or --containers / --no-containers"
+  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] ||
+    die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy or --containers-max-gb"
+  if [ -n "$maxgb" ]; then
+    [[ "$maxgb" =~ ^[1-9][0-9]?$ ]] || die "--containers-max-gb must be 1–99"
+    set_conf CONTAINERS_MAX_GB "$maxgb"
+    echo "nightwarden-agent: images up to $maxgb GB are copied (only with --containers-copy)"
+  fi
+  if [ -n "$copy" ]; then
+    set_conf CONTAINERS_COPY "$copy"
+    if [ "$copy" = 1 ]; then
+      echo "nightwarden-agent: containers copy on – images that cannot be read directly are copied to a temporary file on disk (image save / syft / trivy) and deleted after reading"
+    else echo "nightwarden-agent: containers copy off – images are only read in place"; fi
+    [ -n "$containers" ] || [ -n "$interval" ] || return 0
+  fi
   if [ -n "$containers" ]; then
     set_conf CONTAINERS "$containers"
     case "$containers" in
