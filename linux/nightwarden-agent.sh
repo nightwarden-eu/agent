@@ -35,7 +35,7 @@
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.13.2"
+AGENT_VERSION="1.14.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -370,7 +370,7 @@ payload() {
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
   # testy (PCVE_TEST_PKGS) čtou balíčky mimo distribuci jen z vlastního kořene PCVE_TEST_ROOT, ne ze stroje
   if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
-  printf '{"agent":{"version":%s,"platform":"linux","interval":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")"
+  printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")" "$(jstr "$(current_containers)")"
   printf '"hostname":%s,"machine_id":%s,"ip":%s,' "$(jstr "$host")" "$(jstr "$machine_id")" "$(jstr "$ip")"
   printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s,' \
     "$(jstr "$(os_release_value ID)")" "$(jstr "$(os_release_value VERSION_ID)")" \
@@ -1196,6 +1196,12 @@ install_offline() {
 
 valid_interval() {  # #290: jen hodnota z INTERVALS
   case " $INTERVALS " in *" ${1:-} "*) return 0 ;; *) return 1 ;; esac
+}
+
+current_containers() {  # 1.14.0 (#622): volba kontejnerů pro aplikaci (prázdný stav „vypnuté v agentovi“)
+  local v=""
+  [ -r "$CONF" ] && v="$(conf CONTAINERS 2>/dev/null || true)"
+  case "$v" in 1) echo on ;; all) echo all ;; *) echo off ;; esac
 }
 
 current_interval() {  # INTERVAL z konfigurace (starší instalace bez něj = denně)
