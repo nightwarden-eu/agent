@@ -29,13 +29,17 @@
 #   Offline instalace:  sudo bash nightwarden-agent.sh install --offline --dir /srv/nw-reports --key-file /root/nw-key
 #                       denně zapíše <host>-<datum>.json do složky (0600 root); nahrání: Import vulnerabilities
 #                       → NightWarden offline report, nebo relay skript nightwarden-relay.sh na stroji s přístupem ven
+#   Automatické aktualizace (#623, výchozí vypnuto): install … --auto-update[=remote] [--auto-update-delay 0–14]
+#                       nebo sudo nightwarden-agent configure --auto-update on|off|remote [--auto-update-delay N];
+#                       jen podepsané verze, N dní po vydání (výchozí 3), návrat ke staré verzi, když nová neprojde
+#                       `nightwarden-agent selftest`
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.14.0"
+AGENT_VERSION="1.15.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -370,7 +374,9 @@ payload() {
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
   # testy (PCVE_TEST_PKGS) čtou balíčky mimo distribuci jen z vlastního kořene PCVE_TEST_ROOT, ne ze stroje
   if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
-  printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s},' "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")" "$(jstr "$(current_containers)")"
+  printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
+    "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")" "$(jstr "$(current_containers)")" \
+    "$(jstr "$(au_mode)")" "$(au_delay)" "$(jstr "$(au_state)")"
   printf '"hostname":%s,"machine_id":%s,"ip":%s,' "$(jstr "$host")" "$(jstr "$machine_id")" "$(jstr "$ip")"
   printf '"os":{"family":"linux","id":%s,"version_id":%s,"name":%s,"kernel":%s,' \
     "$(jstr "$(os_release_value ID)")" "$(jstr "$(os_release_value VERSION_ID)")" \
@@ -514,6 +520,8 @@ send() {
          echo "nightwarden-agent: report sent ($(wc -c <"$tmp") bytes): $(sed 's/"machine_key": *"[^"]*"/"machine_key": "(saved)"/' "$resp")"
          # v podshellu: vlastní úklid (trap) a chyba kontejnerů nikdy neshodí hlášení balíčků
          case "$(conf CONTAINERS)" in 1|all) ( containers_send ) || echo "nightwarden-agent: containers: failed ($?)" >&2 ;; esac
+         # #623: automatická aktualizace jen se zapnutou volbou, v podshellu (chyba nikdy neshodí hlášení)
+         if [ "$(au_mode)" != off ]; then ( auto_update_check "$resp" ) || echo "nightwarden-agent: auto-update: failed ($?)" >&2; fi
          true ;;
     429) echo "nightwarden-agent: server asks to wait: $(cat "$resp")" >&2 ;;
     *) die "server answered HTTP $code: $(cat "$resp")" ;;
@@ -1124,8 +1132,12 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 
 install_agent() {
   local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0
+  local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
+      --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
+      --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --offline) offline=1; shift ;;
       --containers) containers=1; shift ;;
       --interval) interval="${2:-}"; shift 2 ;;
@@ -1157,7 +1169,9 @@ install_agent() {
   else  # spuštěno přes rouru (curl … | bash): skript stáhnout znovu, jen stejnou verzi (#125)
     fetch_agent "$url" "$ca" same
   fi
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\n' "$url" "$key" "$ca" "$interval" "$containers" >"$CONF"
+  [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$au" "${audelay:-$AU_DEFAULT_DELAY}" >"$CONF"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
     remove_legacy
@@ -1284,9 +1298,11 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb=""
+  local interval="" containers="" copy="" maxgb="" au="" audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
+      --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
       --no-containers-copy) copy=0; shift ;;
       --containers-max-gb) maxgb="${2:-}"; shift 2 ;;
@@ -1299,8 +1315,23 @@ configure_agent() {
   done
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
-  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] ||
-    die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy or --containers-max-gb"
+  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$au" ] || [ -n "$audelay" ] ||
+    die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --auto-update or --auto-update-delay"
+  if [ -n "$au" ]; then
+    case "$au" in on|off|remote) ;; *) die "--auto-update must be on, off or remote" ;; esac
+    set_conf AUTO_UPDATE "$au"
+    case "$au" in
+      on) echo "nightwarden-agent: automatic updates on – only signed releases, $(au_delay) days after release, rolled back if the new version fails its self-test" ;;
+      remote) echo "nightwarden-agent: automatic updates on; the server may also turn them off and on again" ;;
+      off) echo "nightwarden-agent: automatic updates off" ;;
+    esac
+  fi
+  if [ -n "$audelay" ]; then
+    [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
+    set_conf AUTO_UPDATE_DELAY "$audelay"
+    echo "nightwarden-agent: automatic updates wait $audelay days after a release"
+  fi
+  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || return 0
   if [ -n "$maxgb" ]; then
     [[ "$maxgb" =~ ^[1-9][0-9]?$ ]] || die "--containers-max-gb must be 1–99"
     set_conf CONTAINERS_MAX_GB "$maxgb"
@@ -1332,6 +1363,96 @@ configure_agent() {
 }
 
 # Stáhne agenta ze serveru do $BIN.new (jen https), ověří a atomicky nahradí $BIN. $1 = URL serveru, $2 = CA
+# --------------------------------------------------------------------------- automatické aktualizace (#623)
+# Jen se zapnutou volbou na stroji (výchozí vypnuto; server ji nikdy nezapne). Nová verze se nainstaluje jen když:
+# manifest vydání (agent-release.txt) má platný podpis (ssh-keygen -Y verify, klíče vestavěné v tomto skriptu –
+# nová sada klíčů přijde jen s podepsanou verzí), verze je vyšší a ve stejné hlavní řadě, min_from ≤ nainstalovaná,
+# od chvíle, kdy stroj verzi poprvé uviděl, uplynulo AUTO_UPDATE_DELAY dní (manifest je bez data – stejné vydání =
+# stejný soubor), SHA-256 staženého skriptu = manifest a nový skript projde `selftest`.
+# Stará verze zůstane jako $BIN.prev; když nová po výměně selftest neprojde, vrátí se. Kontrola nejvýš 1× za 20 h.
+AU_DEFAULT_DELAY=3
+AU_NAMESPACE="nightwarden-agent"
+AU_IDENTITY="nightwarden-release"
+AU_STATE_DIR="${ROOT}/var/lib/nightwarden-agent"
+# Veřejné klíče pro podpis vydání (formát allowed_signers: „nightwarden-release namespaces="nightwarden-agent" ssh-ed25519 …“).
+# Zatím prázdné – dokud nebude rozhodnuto, kde je soukromý klíč (#623), se nic automaticky nenainstaluje.
+AU_SIGNERS_DATA=""
+
+au_mode() { local v=""; [ -r "$CONF" ] && v="$(conf AUTO_UPDATE 2>/dev/null || true)"; case "$v" in on|remote) echo "$v" ;; *) echo off ;; esac; }
+au_delay() { local v=""; [ -r "$CONF" ] && v="$(conf AUTO_UPDATE_DELAY 2>/dev/null || true)"; [[ "$v" =~ ^([0-9]|1[0-4])$ ]] && echo "$v" || echo "$AU_DEFAULT_DELAY"; }
+au_state() { head -n 1 "$AU_STATE_DIR/auto-update.state" 2>/dev/null | cut -c1-80 || true; }
+au_set() {  # $1 výsledek (up_to_date, updated, waiting, no_key, bad_signature, rolled_back…), $2 verze
+  mkdir -p "$AU_STATE_DIR" 2>/dev/null || return 0
+  printf '%s %s %s\n' "$1" "${2:--}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$AU_STATE_DIR/auto-update.state"
+  echo "nightwarden-agent: auto-update: $1${2:+ $2}"
+}
+
+au_test_signers() {  # PCVE_AU_SIGNERS jen s testovacím kořenem (ROOT); na stroji vždy prázdné (review #681)
+  if [ -n "$ROOT" ] && [ "$ROOT" != / ]; then printf '%s' "${PCVE_AU_SIGNERS:-}"; fi
+}
+
+selftest_cmd() {  # nový skript před výměnou i po ní: syntaxe, konfigurace, hlášení se sestaví (bez sítě)
+  bash -n "$0" || { echo "nightwarden-agent: selftest: syntax error" >&2; exit 1; }
+  [ -r "$CONF" ] || { echo "nightwarden-agent: selftest: cannot read $CONF" >&2; exit 1; }
+  payload >/dev/null || { echo "nightwarden-agent: selftest: report cannot be built" >&2; exit 1; }
+  echo "nightwarden-agent: selftest ok ($AGENT_VERSION)"
+}
+
+auto_update_check() {  # $1 = odpověď serveru na hlášení (smí jen pozastavit)
+  local resp="$1" w target ver sha src base m sig signers mver minfrom msha now seen
+  [ "$(id -u)" = 0 ] || return 0
+  mkdir -p "$AU_STATE_DIR" 2>/dev/null || return 0
+  if [ -n "$(find "$AU_STATE_DIR/auto-update.checked" -mmin -1200 2>/dev/null)" ]; then return 0; fi
+  touch "$AU_STATE_DIR/auto-update.checked"
+  if grep -q '"auto_update_paused": *true' "$resp" 2>/dev/null; then au_set paused; return 0; fi
+  command -v ssh-keygen >/dev/null 2>&1 || { au_set no_ssh_keygen; return 0; }
+  # PCVE_AU_SIGNERS (soubor s klíči) jen v testech s vlastním kořenem PCVE_ROOT – na stroji (ROOT prázdné) se
+  # nikdy nepoužije: náhradní klíč z prostředí by jinak obešel podpis (review #681)
+  signers="$(au_test_signers)"
+  if [ -z "$signers" ]; then
+    [ -n "$AU_SIGNERS_DATA" ] || { au_set no_key; return 0; }
+  fi
+  target="$(update_target "$(conf URL)" "$(conf KEY)" "$(conf CA)")" || { au_set check_failed; return 0; }
+  read -r ver sha src <<<"$target"
+  [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { au_set check_failed; return 0; }
+  version_lt "$AGENT_VERSION" "$ver" || { au_set up_to_date "$AGENT_VERSION"; return 0; }
+  [ "${ver%%.*}" = "${AGENT_VERSION%%.*}" ] || { au_set major_version "$ver"; return 0; }
+  w="$(mktemp -d)"; m="$w/agent-release.txt"; sig="$w/agent-release.txt.sig"
+  # manifest a podpis vedle skriptu ve stejném tagu veřejného repa (adresa od serveru, ověřená v update_target)
+  [ -n "$src" ] || { rmdir "$w" 2>/dev/null; au_set no_signed_release "$ver"; return 0; }
+  base="${src%/linux/nightwarden-agent.sh}"
+  if ! curl -fsS --proto =https --proto-redir =https --connect-timeout 20 --max-time 60 --max-filesize 65536 \
+         -o "$m" "$base/agent-release.txt" ||
+     ! curl -fsS --proto =https --proto-redir =https --connect-timeout 20 --max-time 60 --max-filesize 65536 \
+         -o "$sig" "$base/agent-release.txt.sig"; then
+    rm -f "$m" "$sig"; rmdir "$w" 2>/dev/null; au_set no_signed_release "$ver"; return 0
+  fi
+  if [ -z "$signers" ]; then signers="$w/allowed_signers"; printf '%s\n' "$AU_SIGNERS_DATA" >"$signers"; fi
+  if ! ssh-keygen -Y verify -f "$signers" -I "$AU_IDENTITY" -n "$AU_NAMESPACE" -s "$sig" <"$m" >/dev/null 2>&1; then
+    rm -f "$m" "$sig" "$w/allowed_signers"; rmdir "$w" 2>/dev/null; au_set bad_signature "$ver"; return 0
+  fi
+  mver="$(sed -n 's/^version \([0-9.]*\)$/\1/p' "$m" | head -n 1)"
+  minfrom="$(sed -n 's/^min_from \([0-9.]*\)$/\1/p' "$m" | head -n 1)"
+  msha="$(sed -n 's|^sha256 \([0-9a-f]\{64\}\) linux/nightwarden-agent\.sh$|\1|p' "$m" | head -n 1)"
+  rm -f "$m" "$sig" "$w/allowed_signers"; rmdir "$w" 2>/dev/null
+  # podepsaný manifest je jediný zdroj pravdy (verze i hash od serveru jen ukazují, kterou verzi hledat)
+  [ "$mver" = "$ver" ] && [ -n "$msha" ] || { au_set bad_manifest "$ver"; return 0; }
+  if [ -n "$minfrom" ] && version_lt "$AGENT_VERSION" "$minfrom"; then au_set needs_manual_update "$ver"; return 0; fi
+  now="$(date -u +%s)"
+  seen="$(awk -v v="$ver" '$1 == v { print $2; exit }' "$AU_STATE_DIR/auto-update.seen" 2>/dev/null)"
+  if ! [[ "$seen" =~ ^[0-9]+$ ]]; then seen="$now"; printf '%s %s\n' "$ver" "$now" >"$AU_STATE_DIR/auto-update.seen"; fi
+  if [ $(( now - seen )) -lt $(( $(au_delay) * 86400 )) ]; then au_set waiting "$ver"; return 0; fi
+  [ "$(au_state | cut -d' ' -f1-2)" = "rolled_back $ver" ] && { echo "nightwarden-agent: auto-update: $ver failed before, waiting for a newer release"; return 0; }
+  download_checked "$base/linux/nightwarden-agent.sh" "" "$msha" "github.com/nightwarden-eu/agent" || { au_set download_failed "$ver"; return 0; }
+  if ! PCVE_CONF="$CONF" bash "$BIN.new" selftest >/dev/null 2>&1; then rm -f "$BIN.new"; au_set failed_selftest "$ver"; return 0; fi
+  cp -p "$BIN" "$BIN.prev"
+  ( install_new "$BIN.new" "" "$ver" ) || { au_set install_failed "$ver"; return 0; }
+  if ! PCVE_CONF="$CONF" "$BIN" selftest >/dev/null 2>&1; then
+    mv -f "$BIN.prev" "$BIN"; au_set rolled_back "$ver"; return 0
+  fi
+  au_set updated "$ver"
+}
+
 version_lt() {  # $1 < $2 (sort -V)
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
 }
@@ -1477,7 +1598,7 @@ uninstall_agent() {
     rm -f "$ROOT/etc/systemd/system/$UNIT.service" "$ROOT/etc/systemd/system/$UNIT.timer"
     systemctl daemon-reload 2>/dev/null || true
   fi
-  rm -f "$ROOT/etc/cron.d/$UNIT" "$CONF" "$BIN"
+  rm -f "$ROOT/etc/cron.d/$UNIT" "$CONF" "$BIN" "$BIN.prev" "$BIN.new"
   remove_legacy
   echo "nightwarden-agent: removed. The asset stays in NightWarden (delete it there if you want)."
 }
@@ -1490,5 +1611,6 @@ case "${1:-}" in
   update) shift; update_agent "$@" ;;
   uninstall) uninstall_agent ;;
   version) echo "$AGENT_VERSION" ;;
+  selftest) selftest_cmd ;;
   *) sed -n '2,/^# Závislosti/p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
