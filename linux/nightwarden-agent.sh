@@ -33,13 +33,16 @@
 #                       nebo sudo nightwarden-agent configure --auto-update on|off|remote [--auto-update-delay N];
 #                       jen podepsané verze, N dní po vydání (výchozí 3), návrat ke staré verzi, když nová neprojde
 #                       `nightwarden-agent selftest`
+#   Služby (1.16.0):    běžící služby a naslouchající porty (jen čtení: systemctl, ss, /proc/<pid>/exe, balíček
+#                       binárky; bez adres a domovských adresářů), výchozí zapnuto; configure --no-services vypne,
+#                       install … --no-services hned při instalaci
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.15.0"
+AGENT_VERSION="1.16.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -364,6 +367,128 @@ machine_id() {
   printf '%s' "${PCVE_TEST_MACHINE_ID:-$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true)}"
 }
 
+# --------------------------------------------------------------------------- běžící služby (#611, 1.16.0)
+# Jen čtení stavu: systemctl (jednotky, zapnuté po startu, ExecStart / MainPID), ss (naslouchající porty), binárka
+# procesu z /proc/<pid>/exe a balíček binárky (dpkg -S / rpm -qf / apk). Neposílá se adresa (jen „do sítě“ /
+# „jen lokálně“), ani cesty v domovských adresářích. Vypnutí: configure --no-services. Limity: 500 položek, 20 s.
+SVC_MAX=500
+SVC_PROC="${PCVE_PROC:-/proc}"   # PCVE_PROC jen testy
+
+svc_scope() {  # adresa ze ss -> network / local
+  local a="${1%\%*}"; a="${a#[}"; a="${a%]}"
+  case "$a" in 127.*|::1|localhost|::ffff:127.*) echo local ;; *) echo network ;; esac
+}
+
+svc_pkg_of() {  # stdin: cesty binárek -> "cesta<TAB>balíček" (jen co správce balíčků zná)
+  local paths=() p alt
+  while IFS= read -r p; do [ -n "$p" ] && paths+=("$p"); done
+  [ "${#paths[@]}" -gt 0 ] || return 0
+  if command -v dpkg >/dev/null 2>&1; then
+    for p in "${paths[@]}"; do
+      alt="$p"; case "$p" in /usr/*) alt="${p#/usr}" ;; *) alt="/usr$p" ;; esac  # usrmerge: /sbin vs /usr/sbin
+      dpkg -S "$p" "$alt" 2>/dev/null | awk -v want="$p" -F ': ' 'NF >= 2 { split($1, a, ", "); print want "\t" a[1]; exit }'
+    done
+  elif command -v rpm >/dev/null 2>&1; then
+    for p in "${paths[@]}"; do
+      rpm -qf --qf '%{NAME}\n' "$p" 2>/dev/null | head -n 1 | awk -v want="$p" '/^[A-Za-z0-9]/ && !/ / { print want "\t" $0 }'
+    done
+  elif command -v apk >/dev/null 2>&1; then
+    for p in "${paths[@]}"; do
+      apk info --who-owns "$p" 2>/dev/null | awk -v want="$p" '/ is owned by / { n = $NF; sub(/-[0-9].*$/, "", n); print want "\t" n }'
+    done
+  fi
+}
+
+svc_collect() {  # -> "U<TAB>jednotka<TAB>active<TAB>sub<TAB>enabled<TAB>binárka<TAB>mainpid" a "L<TAB>proto<TAB>scope<TAB>port<TAB>pid<TAB>proces<TAB>binárka<TAB>kontejner"
+  local units enabled line pid exe ctr
+  if command -v systemctl >/dev/null 2>&1 &&
+     units="$(systemctl list-units --type=service --all --no-legend --plain --no-pager 2>/dev/null)" && [ -n "$units" ]; then
+    enabled="$(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)"
+    # běžící, zapnuté a vypnuté po startu (ne statické / maskované / instance šablon)
+    { printf '%s\n' "$units" | awk '$1 ~ /\.service$/ { print "A\t" $1 "\t" $3 "\t" $4 }'
+      printf '%s\n' "$enabled" | awk '$1 ~ /\.service$/ { print "E\t" $1 "\t" $2 }'; } |
+      awk -F '\t' '$1 == "E" { st[$2] = $3; next } { act[$2] = $3; sub_[$2] = $4; order[++n] = $2 }
+        END { for (i = 1; i <= n; i++) { u = order[i]; e = (u in st) ? st[u] : "unknown"
+                if (act[u] == "active" || e == "enabled") { print u "\t" act[u] "\t" sub_[u] "\t" e; seen[u] = 1 } }
+              # i vypnuté (disabled): balíček je nainstalovaný, služba neběží – nižší váha nálezů (#611)
+              for (u in st) if ((st[u] == "enabled" || st[u] == "disabled") && !(u in seen) && u !~ /@\.service$/)
+                print u "\tinactive\tdead\t" st[u] }' |
+      head -n "$SVC_MAX" >"$SVC_TMP/units"
+    cut -f1 "$SVC_TMP/units" | grep -E '^[A-Za-z0-9@._:-]+\.service$' | xargs -r -n 100 systemctl show -p Id -p ExecStart -p MainPID 2>/dev/null |
+      awk -v RS= -F '\n' '{ id = bin = pid = ""   # blok jedné jednotky (pořadí vlastností dává systemctl, ne -p)
+             for (i = 1; i <= NF; i++) {
+               if ($i ~ /^Id=/) id = substr($i, 4)
+               else if ($i ~ /^MainPID=/) pid = substr($i, 9)
+               else if ($i ~ /^ExecStart=/ && match($i, /path=[^ ;]+/)) bin = substr($i, RSTART + 5, RLENGTH - 5) }
+             # systemd 256+: ExecStart bez adresáře (path=systemd-tmpfiles) – pevná vyhledávací cesta systemd;
+             # jen bezpečné jméno (do test -x nesmí nic jiného)
+             if (bin != "" && bin !~ /^\// && bin ~ /^[A-Za-z0-9._+-]+$/) {
+               n = split("/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin", d, " "); r = ""
+               for (j = 1; j <= n && r == ""; j++) if (system("test -x \047" d[j] "/" bin "\047") == 0) r = d[j] "/" bin
+               bin = r }
+             if (id != "") print id "\t" bin "\t" pid }' >"$SVC_TMP/show"
+    awk -F '\t' 'NR == FNR { b[$1] = $2; p[$1] = $3; next } { print "U\t" $1 "\t" $2 "\t" $3 "\t" $4 "\t" b[$1] "\t" p[$1] }' \
+      "$SVC_TMP/show" "$SVC_TMP/units"
+  fi
+  command -v ss >/dev/null 2>&1 || return 0
+  ss -H -ltnup 2>/dev/null | head -n "$SVC_MAX" | while IFS= read -r line; do
+    read -r -a f <<<"$line"
+    [ "${#f[@]}" -ge 5 ] || continue
+    local proto="${f[0]}" addr="${f[4]}" port name
+    port="${addr##*:}"; addr="${addr%:*}"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] || continue
+    pid="$(printf '%s' "$line" | sed -n 's/.*users:(("[^"]*",pid=\([0-9]*\).*/\1/p')"
+    name="$(printf '%s' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._:@-' | cut -c1-64)"
+    exe=""; ctr=0
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+      exe="$(readlink "$SVC_PROC/$pid/exe" 2>/dev/null || true)"; exe="${exe% (deleted)}"
+      # kontejner podle cgroup (vlastní mount namespace mají i služby s PrivateTmp / ProtectSystem – to nestačí)
+      # (docker.service / containerd.service samy jsou na hostiteli; kontejner = docker-<id>.scope, /docker/<id>…)
+      if grep -qE 'docker[-/][0-9a-f]{12}|libpod-[0-9a-f]{12}|/lxc[./]|lxc\.payload|kubepods|machine\.slice' \
+           "$SVC_PROC/$pid/cgroup" 2>/dev/null; then ctr=1; fi
+    fi
+    printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$proto" "$(svc_scope "$addr")" "$port" "$pid" "$name" "$exe" "$ctr"
+  done
+}
+
+services_json() {  # sekce "services" hlášení (null = vypnuto / nezjištěno)
+  local v="" first f
+  [ -r "$CONF" ] && v="$(conf SERVICES 2>/dev/null || true)"
+  if [ "$v" = 0 ]; then printf 'null'; return; fi
+  SVC_TMP="$(mktemp -d)"
+  timeout 20 bash -c "$(declare -f svc_scope svc_collect); SVC_MAX=$SVC_MAX SVC_PROC='$SVC_PROC' SVC_TMP='$SVC_TMP'; svc_collect" \
+    >"$SVC_TMP/all" 2>/dev/null || true
+  if [ ! -s "$SVC_TMP/all" ]; then printf 'null'; rm -f "$SVC_TMP"/*; rmdir "$SVC_TMP"; return; fi
+  # balíčky binárek (procesy v kontejnerech a domovské adresáře ne)
+  awk -F '\t' '($1 == "U" && $6 ~ /^\//) { print $6 } ($1 == "L" && $8 == "0" && $7 ~ /^\//) { print $7 }' "$SVC_TMP/all" |
+    grep -vE '^/(home|root)/' | sort -u | head -n 200 >"$SVC_TMP/bins" || true
+  timeout 20 bash -c "$(declare -f svc_pkg_of); svc_pkg_of" <"$SVC_TMP/bins" >"$SVC_TMP/pkgs" 2>/dev/null || true
+  awk -F '\t' -v OFS='\t' 'NR == FNR { pk[$1] = $2; next }
+    function priv(p) { return (p ~ /^\/(home|root)\//) ? "" : p }
+    $1 == "U" { if ($7 ~ /^[1-9][0-9]*$/) unitpid[$7] = $2; print "U", $2, $3, $4, $5, pk[$6], priv($6); next }
+    $1 == "L" { print "L", $2, $3, $4, $6, ($8 == "1" ? "" : pk[$7]), unitpid[$5], $8, ($8 == "1" ? "" : priv($7)) }' \
+    "$SVC_TMP/pkgs" "$SVC_TMP/all" >"$SVC_TMP/rows"
+  printf '{"collected":"%s","units":[' "$(grep -q '^U' "$SVC_TMP/all" && echo systemd || echo none)"
+  first=1
+  while IFS=$'\037' read -r -a f; do
+    [ "${f[0]}" = U ] || continue
+    [ -n "$first" ] || printf ','; first=""
+    printf '{"name":%s,"active":%s,"sub":%s,"enabled":%s,"package":%s,"binary":%s}' "$(jstr "${f[1]}")" \
+      "$(jstr "${f[2]}")" "$(jstr "${f[3]}")" "$(jstr "${f[4]}")" "$(jstr "${f[5]:-}")" "$(jstr "${f[6]:-}")"
+  done < <(tr '\t' '\037' <"$SVC_TMP/rows")
+  printf '],"listeners":['
+  first=1
+  while IFS=$'\037' read -r -a f; do
+    [ "${f[0]}" = L ] || continue
+    [ -n "$first" ] || printf ','; first=""
+    printf '{"proto":%s,"scope":%s,"port":%d,"process":%s,"package":%s,"unit":%s,"container":%s,"binary":%s}' \
+      "$(jstr "${f[1]}")" "$(jstr "${f[2]}")" "${f[3]}" "$(jstr "${f[4]:-}")" "$(jstr "${f[5]:-}")" \
+      "$(jstr "${f[6]:-}")" "$([ "${f[7]:-0}" = 1 ] && echo true || echo false)" "$(jstr "${f[8]:-}")"
+  done < <(tr '\t' '\037' <"$SVC_TMP/rows")
+  printf ']}'
+  rm -f "$SVC_TMP"/*; rmdir "$SVC_TMP"
+}
+
 payload() {
   local host machine_id ip kernel fmt pkgs_file
   host="$(host_name)"
@@ -402,7 +527,9 @@ payload() {
   printf '"livepatch":{"active":'
   livepatch_active | json_list 20 '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
   printf ',"status":%s},' "$(jstr "$(livepatch_status)")"
-  printf '"packages":'
+  printf '"services":'
+  services_json
+  printf ',"packages":'
   if [ -s "$pkgs_file" ]; then packages_json "${fmt:-none}" <"$pkgs_file"; else printf '[]'; fi
   printf '}\n'
   rm -f "$pkgs_file"
@@ -1131,10 +1258,11 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --no-services) services=0; shift ;;            # #611: bez stavu služeb a portů
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1170,8 +1298,9 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$au" "${audelay:-$AU_DEFAULT_DELAY}" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" >"$CONF"
+  [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
     remove_legacy
@@ -1298,9 +1427,11 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" au="" audelay=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --services) services=1; shift ;;                # #611
+      --no-services) services=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1315,8 +1446,13 @@ configure_agent() {
   done
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
-  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$au" ] || [ -n "$audelay" ] ||
-    die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --auto-update or --auto-update-delay"
+  [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
+    [ -n "$audelay" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --auto-update or --auto-update-delay"
+  if [ -n "$services" ]; then
+    set_conf SERVICES "$services"
+    if [ "$services" = 1 ]; then echo "nightwarden-agent: services on (running services and listening ports, read-only)"
+    else echo "nightwarden-agent: services off"; fi
+  fi
   if [ -n "$au" ]; then
     case "$au" in on|off|remote) ;; *) die "--auto-update must be on, off or remote" ;; esac
     set_conf AUTO_UPDATE "$au"
@@ -1579,6 +1715,7 @@ update_agent() {  # 1.1.0: aktualizace jedním příkazem, konfigurace (URL, kl�
   fi
   install_new "$BIN.new" "" "$ver"
   echo "nightwarden-agent: updated to $("$BIN" version); sending a report now"
+  [ "$(conf SERVICES 2>/dev/null || true)" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   "$BIN" run
 }
 
