@@ -36,13 +36,15 @@
 #   Služby (1.16.0):    běžící služby a naslouchající porty (jen čtení: systemctl, ss, /proc/<pid>/exe, balíček
 #                       binárky; bez adres a domovských adresářů), výchozí zapnuto; configure --no-services vypne,
 #                       install … --no-services hned při instalaci
+#   Nastavení (1.17.0): sshd_config + Include (PermitRootLogin, PasswordAuthentication, PermitEmptyPasswords; bloky
+#                       Match se neposuzují) – součást sekce služeb, vypíná se s ní
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.16.0"
+AGENT_VERSION="1.17.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -451,6 +453,43 @@ svc_collect() {  # -> "U<TAB>jednotka<TAB>active<TAB>sub<TAB>enabled<TAB>binárk
   done
 }
 
+# #611 B: nastavení sshd jen ze souborů (žádné sshd -T): sshd_config + Include (glob seřazený jako u sshd), první výskyt
+# vyhrává. Bloky Match se neposuzují: volba mimo Match = globální, volba jen v Match = "match_only", chybí = "default".
+SVC_ETC="${PCVE_ETC:-/etc}"
+sshd_walk() {  # sshd_walk <soubor> <v Match 0/1> <hloubka> -> "klíč<TAB>hodnota<TAB>vMatch"
+  local file=$1 inm=$2 depth=$3 line key val inc g
+  [ "$depth" -le 4 ] && [ "${SSHD_FILES:-0}" -lt 20 ] || return 0
+  SSHD_FILES=$((${SSHD_FILES:-0} + 1))
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; line="${line/=/ }"
+    read -r key val _ <<<"$line" || true
+    [ -n "$key" ] || continue
+    case "${key,,}" in
+      match) inm=1 ;;
+      include)
+        for inc in $val; do
+          case "$inc" in /*) ;; *) inc="$SVC_ETC/ssh/$inc" ;; esac
+          [[ "$inc" == "$SVC_ETC"/ssh/* ]] || continue  # jen konfigurace sshd, nic jiného se nečte
+          for g in $inc; do [ -f "$g" ] && sshd_walk "$g" "$inm" $((depth + 1)); done
+        done ;;
+      permitrootlogin|passwordauthentication|permitemptypasswords)
+        printf '%s\t%s\t%s\n' "${key,,}" "$(printf '%s' "${val,,}" | tr -cd 'a-z-' | cut -c1-24)" "$inm" ;;
+    esac
+  done < <(head -n 200 "$file" 2>/dev/null)
+}
+
+sshd_settings() {  # -> JSON objekt, nebo null (sshd_config chybí / nečitelný)
+  [ -r "$SVC_ETC/ssh/sshd_config" ] || { printf 'null'; return; }
+  SSHD_FILES=0 sshd_walk "$SVC_ETC/ssh/sshd_config" 0 0 | awk -F '\t' '
+    { if ($3 == "0") { if (!($1 in g)) g[$1] = $2 } else m[$1] = 1 }
+    END {
+      n = split("permitrootlogin:permit_root_login passwordauthentication:password_authentication permitemptypasswords:permit_empty_passwords", k, " ")
+      printf "{"
+      for (i = 1; i <= n; i++) { split(k[i], kv, ":"); v = (kv[1] in g) ? g[kv[1]] : ((kv[1] in m) ? "match_only" : "default")
+        printf "%s\"%s\":\"%s\"", (i > 1 ? "," : ""), kv[2], v }
+      printf "}" }'
+}
+
 services_json() {  # sekce "services" hlášení (null = vypnuto / nezjištěno)
   local v="" first f
   [ -r "$CONF" ] && v="$(conf SERVICES 2>/dev/null || true)"
@@ -485,7 +524,7 @@ services_json() {  # sekce "services" hlášení (null = vypnuto / nezjištěno)
       "$(jstr "${f[1]}")" "$(jstr "${f[2]}")" "${f[3]}" "$(jstr "${f[4]:-}")" "$(jstr "${f[5]:-}")" \
       "$(jstr "${f[6]:-}")" "$([ "${f[7]:-0}" = 1 ] && echo true || echo false)" "$(jstr "${f[8]:-}")"
   done < <(tr '\t' '\037' <"$SVC_TMP/rows")
-  printf ']}'
+  printf '],"settings":{"sshd":%s}}' "$(timeout 5 bash -c "$(declare -f sshd_walk sshd_settings); SVC_ETC='$SVC_ETC'; sshd_settings" 2>/dev/null || printf 'null')"
   rm -f "$SVC_TMP"/*; rmdir "$SVC_TMP"
 }
 
