@@ -38,13 +38,16 @@
 #                       install … --no-services hned při instalaci
 #   Nastavení (1.17.0): sshd_config + Include (PermitRootLogin, PasswordAuthentication, PermitEmptyPasswords; bloky
 #                       Match se neposuzují) – součást sekce služeb, vypíná se s ní
+#   Java (1.18.0):      knihovny z pom.properties v .jar / .war / .ear (i vnořené: Spring Boot, WEB-INF/lib) pod
+#                       /opt, /srv, /usr/local, /usr/share/java, /var/lib, /var/www jako Maven group:artifact; jen čte
+#                       (ZIP v paměti, python3), bez /home a /root; configure --no-java / install … --no-java vypne
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.17.0"
+AGENT_VERSION="1.18.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -232,6 +235,72 @@ lang_flatpak() {  # /var/lib/flatpak/app/<id>/current/active/files/share/metainf
            | sed -n 's/.*version="\([0-9A-Za-z][0-9A-Za-z.+~_-]*\)".*/\1/p')"
     [ -n "$ver" ] && printf '%s\t\t%s\tflatpak\n' "$id" "$ver"
   done | head -n "$LANG_MAX"
+}
+
+# #678 (1.18.0): Java knihovny v .jar / .war / .ear – jen META-INF/maven/<group>/<artifact>/pom.properties (přesné
+# jméno group:artifact pro OSV Maven). Archiv se čte jako ZIP v paměti (python3 zipfile, jen standardní knihovna), nic
+# se nerozbaluje na disk ani nespouští. Pevné kořeny bez /home a /root, jen jeden souborový systém (-xdev), symlinky
+# se nenásledují. Limity: archiv do 256 MB, vnořený do 64 MB (hloubka 2), 3000 archivů, LANG_MAX knihoven, 50 s.
+# Bez python3 se nic nehlásí. Vypnutí: configure --no-java.
+lang_maven() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -I - "$(lang_root)" "$LANG_MAX" <<'PY'
+import io, os, re, stat, sys, time, zipfile
+root, max_libs = sys.argv[1], int(sys.argv[2])
+dirs = ("/opt", "/srv", "/usr/local", "/usr/share/java", "/var/lib", "/var/www")
+skip = ("/home", "/root", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/lib/docker", "/var/lib/containers")
+deadline, archives, seen = time.monotonic() + 50, 0, set()
+ok = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+okv = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,100}$")
+
+def props(data):
+    out = {}
+    for line in data.decode("utf-8", "replace").splitlines()[:200]:
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
+
+def scan(z, depth):
+    for info in z.infolist()[:20000]:
+        n = info.filename
+        if n.startswith("META-INF/maven/") and n.endswith("/pom.properties") and info.file_size < 65536:
+            p = props(z.read(info))
+            g, a, v = p.get("groupId", ""), p.get("artifactId", ""), p.get("version", "")
+            if ok.match(g) and ok.match(a) and okv.match(v) and (g, a, v) not in seen and len(seen) < max_libs:
+                seen.add((g, a, v))
+                print(f"{g}:{a}\t\t{v}\tmaven")
+        elif depth < 2 and n.endswith((".jar", ".war")) and 0 < info.file_size <= 64 << 20:  # fat-jar, .war, .ear
+            try:
+                scan(zipfile.ZipFile(io.BytesIO(z.read(info))), depth + 1)
+            except Exception:
+                pass
+
+for d in dirs:
+    top = root + d
+    try:
+        dev = os.lstat(top).st_dev
+    except OSError:
+        continue
+    for cur, subdirs, files in os.walk(top):
+        rel = cur[len(root):] or "/"
+        subdirs[:] = [s for s in subdirs if not (rel.rstrip("/") + "/" + s).startswith(skip)]
+        for f in files:
+            if time.monotonic() > deadline or archives >= 3000 or len(seen) >= max_libs:
+                sys.exit(0)
+            if not f.endswith((".jar", ".war", ".ear")):
+                continue
+            path = os.path.join(cur, f)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_dev != dev or st.st_size > 256 << 20:
+                    continue
+                archives += 1
+                with zipfile.ZipFile(path) as z:
+                    scan(z, 0)
+            except Exception:
+                continue
+PY
 }
 
 collect_lang_packages() {
@@ -537,7 +606,11 @@ payload() {
   pkgs_file="$(mktemp)"
   fmt="$(collect_packages 2>&1 >"$pkgs_file" | tail -n1)"
   # testy (PCVE_TEST_PKGS) čtou balíčky mimo distribuci jen z vlastního kořene PCVE_TEST_ROOT, ne ze stroje
-  if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true; fi
+  if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true
+    if [ "$( { [ -r "$CONF" ] && conf JAVA; } 2>/dev/null || true)" != 0 ]; then  # #678: Java knihovny (vypnutí --no-java)
+      timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_maven); LANG_MAX=$LANG_MAX; lang_maven" >>"$pkgs_file" 2>/dev/null || true
+    fi
+  fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
     "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")" "$(jstr "$(current_containers)")" \
     "$(jstr "$(au_mode)")" "$(au_delay)" "$(jstr "$(au_state)")"
@@ -1297,11 +1370,12 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-services) services=0; shift ;;            # #611: bez stavu služeb a portů
+      --no-java) java=0; shift ;;                    # #678: bez Java knihoven
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1337,8 +1411,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -1466,11 +1540,13 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
       --no-services) services=0; shift ;;
+      --java) java=1; shift ;;                        # #678
+      --no-java) java=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1486,7 +1562,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --auto-update or --auto-update-delay"
+  if [ -n "$java" ]; then
+    set_conf JAVA "$java"
+    if [ "$java" = 1 ]; then echo "nightwarden-agent: Java libraries on (pom.properties in .jar / .war / .ear, read-only)"
+    else echo "nightwarden-agent: Java libraries off"; fi
+  fi
   if [ -n "$services" ]; then
     set_conf SERVICES "$services"
     if [ "$services" = 1 ]; then echo "nightwarden-agent: services on (running services and listening ports, read-only)"
