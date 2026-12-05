@@ -16,6 +16,9 @@
 
   Works in Windows PowerShell 5.1 (Windows 10 / Server 2016 and newer) and PowerShell 7.
   Config: %ProgramData%\NightWarden\agent.json, readable only by SYSTEM and Administrators.
+  Own machine key (1.2.0): after the first accepted report the server answers with a key for this machine only; the
+  agent stores it in agent.json instead of the client key. If it cannot be stored the run fails (no silent return to
+  the client key: the server refuses client-key reports for a machine with its own key).
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
@@ -32,7 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # own source text, also when started as: & ([scriptblock]::Create((irm .../nightwarden-agent.ps1))) -Install ...
 $SelfSource = $MyInvocation.MyCommand.ScriptBlock.ToString()
-$AgentVersion = '1.1.2'
+$AgentVersion = '1.2.0'
 $TaskName = 'NightWarden agent'
 $ProgDir = Join-Path $env:ProgramFiles 'NightWarden'
 $DataDir = Join-Path $env:ProgramData 'NightWarden'
@@ -216,6 +219,16 @@ function Set-TlsAndCa($CaFile) {
     }
 }
 
+# Own machine key from the server answer (#348 C): only a well-formed key, written like the install (new temporary file,
+# ACL only SYSTEM + Administrators, then replace) and read back. Never printed or logged. Any failure is an error.
+function Save-MachineKey($Cfg, [string]$MachineKey) {
+    if ($MachineKey -cnotmatch '^pcve_[0-9a-f]{8}_[A-Za-z0-9_-]{20,64}$') { throw 'the server sent a machine key in an unknown format; it was not saved' }
+    $json = [ordered]@{ Url = "$($Cfg.Url)".TrimEnd('/'); Key = $MachineKey; CaFile = "$($Cfg.CaFile)" } | ConvertTo-Json
+    Write-Protected $ConfigPath $json -Protect
+    $check = Read-Config
+    if ("$($check.Key)" -cne $MachineKey) { throw "$ConfigPath does not contain the new machine key after writing it" }
+}
+
 function Send-Report {
     try {
         $cfg = Read-Config
@@ -227,20 +240,33 @@ function Send-Report {
     $json = Get-Payload | ConvertTo-Json -Depth 6 -Compress
     $body = [Text.Encoding]::UTF8.GetBytes($json)   # 5.1 would send a string body in the wrong encoding
     if ($TestNoSend) {
-        $msg = Write-RunLog "TEST (NW_AGENT_TEST_NO_SEND=1): configuration read, report of $($body.Length) bytes not sent"
-        Write-Output $msg
-        return
+        $msg = "TEST (NW_AGENT_TEST_NO_SEND=1): configuration read, report of $($body.Length) bytes not sent"
+        # tests only (CI): server answer from a file, so that saving the machine key is tested without a server
+        $answer = $env:NW_AGENT_TEST_ANSWER
+        if (-not $answer) { Write-Output (Write-RunLog $msg); return }
+        $r = Get-Content -LiteralPath $answer -Raw | ConvertFrom-Json
+    } else {
+        Set-TlsAndCa $cfg.CaFile
+        $uri = "$($cfg.Url.TrimEnd('/'))/api/v1/agent/report"
+        try {
+            $r = Invoke-RestMethod -Method Post -Uri $uri -Body $body -ContentType 'application/json; charset=utf-8' `
+                -Headers @{ Authorization = "Bearer $($cfg.Key)"; 'User-Agent' = "nightwarden-agent/$AgentVersion" } `
+                -UseBasicParsing -TimeoutSec 120
+            $msg = "sent $($body.Length) bytes: asset $($r.asset.name), components $($r.components | ConvertTo-Json -Compress)"
+        } catch {
+            $line = Write-RunLog "FAILED: $($_.Exception.Message) $($_.ErrorDetails.Message)"
+            throw $line
+        }
     }
-    Set-TlsAndCa $cfg.CaFile
-    $uri = "$($cfg.Url.TrimEnd('/'))/api/v1/agent/report"
-    try {
-        $r = Invoke-RestMethod -Method Post -Uri $uri -Body $body -ContentType 'application/json; charset=utf-8' `
-            -Headers @{ Authorization = "Bearer $($cfg.Key)"; 'User-Agent' = "nightwarden-agent/$AgentVersion" } `
-            -UseBasicParsing -TimeoutSec 120
-        $msg = "sent $($body.Length) bytes: asset $($r.asset.name), components $($r.components | ConvertTo-Json -Compress)"
-    } catch {
-        $line = Write-RunLog "FAILED: $($_.Exception.Message) $($_.ErrorDetails.Message)"
-        throw $line
+    if ($r.machine_key) {   # 1.2.0 (#348 C): this machine got its own key; it replaces the client key
+        try {
+            Save-MachineKey $cfg "$($r.machine_key)"
+        } catch {
+            $line = Write-RunLog ("FAILED: report accepted, but the machine key could not be saved: " +
+                (Get-AccessHelp 'write' $_.Exception.Message) + ' Reset the machine key on the machine page and install again.')
+            throw $line
+        }
+        $msg += "; this machine got its own key (saved in $ConfigPath, the client key was removed)"
     }
     Write-Output (Write-RunLog $msg)
 }

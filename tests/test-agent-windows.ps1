@@ -2,7 +2,7 @@
 #   clean install, configuration readable by Administrators and by SYSTEM (scheduled task), permissions only SYSTEM +
 #   Administrators, reinstall over an existing install and over broken permissions (owner TrustedInstaller, no rules),
 #   -Run with an unreadable configuration (clear message), -Repair, -Payload, uninstall incl. broken permissions and
-#   the old ProjectCVE folders.
+#   the old ProjectCVE folders, saving the own machine key from the server answer (#604).
 # Sending is switched off with NW_AGENT_TEST_NO_SEND=1 (environment variable for tests only, not a parameter).
 # Runs on the CI runner only: it installs the agent, creates scheduled tasks and changes C:\ProgramData.
 $ErrorActionPreference = 'Stop'
@@ -15,6 +15,7 @@ $Config = Join-Path $DataDir 'agent.json'
 $Log = Join-Path $DataDir 'last-run.log'
 $Url = 'https://nightwarden.invalid'
 $TestKey = 'pcve_cikey001_' + [guid]::NewGuid().ToString('N')
+$MachineKey = 'pcve_c1ab2c3d_' + [guid]::NewGuid().ToString('N')   # #604: own machine key from the server answer
 $SidSystem = 'S-1-5-18'
 $SidAdmins = 'S-1-5-32-544'
 $SidTrustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
@@ -31,7 +32,7 @@ function Invoke-Agent([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     $out = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Agent @Arguments 2>&1 | ForEach-Object { "$_" }
     $text = ($out -join "`n")
-    Write-Host ($text -replace [regex]::Escape($TestKey), '***')
+    Write-Host (($text -replace [regex]::Escape($TestKey), '***') -replace [regex]::Escape($MachineKey), '***')
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
 }
 
@@ -179,6 +180,28 @@ $env:NW_AGENT_KEY = 'not-a-key'
 $r = Invoke-Agent @('-Install', '-Url', $Url)
 Remove-Item Env:NW_AGENT_KEY
 Check ($r.Code -ne 0 -and $r.Text -match 'must look like pcve_' -and $r.Text -notmatch 'not-a-key') 'bad key refused without echo'
+
+Step '5c. own machine key from the server answer (#604): saved instead of the client key, protected, never printed'
+$answerFile = Join-Path $env:TEMP 'nwci-answer.json'
+[ordered]@{ asset = @{ name = 'ci' }; components = @{}; machine_key = 'pcve_bad' } | ConvertTo-Json | Set-Content -LiteralPath $answerFile
+$env:NW_AGENT_TEST_ANSWER = $answerFile
+$before = Get-Content -LiteralPath $Config -Raw
+$r = Invoke-Agent @('-Run')
+Check ($r.Code -ne 0 -and (Get-Content -LiteralPath $Log -Raw) -match 'machine key could not be saved') 'malformed machine key: run fails with a clear message'
+Check ((Get-Content -LiteralPath $Config -Raw) -eq $before) 'malformed machine key: configuration unchanged'
+[ordered]@{ asset = @{ name = 'ci' }; components = @{}; machine_key = $MachineKey } | ConvertTo-Json | Set-Content -LiteralPath $answerFile
+$r = Invoke-Agent @('-Run')
+Check ($r.Code -eq 0) '-Run with a machine key in the answer exits 0'
+$cfgNow = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+Check ($cfgNow.Key -ceq $MachineKey -and $cfgNow.Url -eq $Url) 'agent.json: machine key instead of the client key, URL kept'
+Check (Test-OnlySystemAdmins $Config $false) 'agent.json permissions after saving the machine key'
+Check (-not (Get-ChildItem -LiteralPath $DataDir -Filter '*.tmp' -Force)) 'no temporary file left after saving the machine key'
+$logText = Get-Content -LiteralPath $Log -Raw
+Check ($logText -match 'got its own key' -and -not $r.Text.Contains($MachineKey) -and -not $logText.Contains($MachineKey)) 'machine key saved, not in the output nor in last-run.log'
+Remove-Item Env:NW_AGENT_TEST_ANSWER
+Remove-Item -LiteralPath $answerFile -Force
+$r = Invoke-Agent @('-Repair')
+Check ($r.Code -eq 0 -and (Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json).Key -ceq $MachineKey) '-Repair keeps the machine key'
 
 Step '6. -Payload (nothing sent)'
 $r = Invoke-Agent @('-Payload')
