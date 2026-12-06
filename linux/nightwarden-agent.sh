@@ -48,13 +48,15 @@
 #                       sériová čísla ani UUID ne; configure --no-hardware vypne
 #   Binárky (1.21.0):   Go (buildinfo + verze Go), Rust (cargo auditable), .NET (*.deps.json), conda (conda-meta) –
 #                       jen čtení souborů, nic se nespouští; configure --no-binaries vypne
+#   Runtime (1.22.0):   Python, Node.js, PHP, Java (JDK mimo distribuci) a .NET nainstalované mimo balíčky – verze ze
+#                       souborů (hlavičky, „release“, adresáře), nic se nespouští; vypíná se s binárkami
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.21.0"
+AGENT_VERSION="1.22.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -554,6 +556,49 @@ for top in ("/opt", "/usr/local"):
 PY
 }
 
+# #678 bod 4 (1.22.0): běhová prostředí mimo balíčky distribuce – jen soubory s verzí, nic se nespouští: Python
+# (include/python3.*/patchlevel.h), Node.js (include/node/node_version.h), PHP (include/php/main/php_version.h) pod
+# /usr/local a /opt, Java (soubor „release“ JDK v /usr/lib/jvm a /opt; sestavení distribucí ne – hlásí je balíčky),
+# .NET (shared/Microsoft.{NETCore,AspNetCore}.App/<verze> v /usr/share/dotnet, /opt/dotnet, /usr/local/share/dotnet).
+# Výstup: runtime<TAB><TAB>verze<TAB>runtime (bez cest). Vypíná se s binárkami (configure --no-binaries).
+lang_runtimes() {
+  local r f v d n impl key
+  r="$(lang_root)"
+  rt_ok() { printf '%s' "$1" | grep -Eq '^[0-9][0-9A-Za-z._+-]{0,40}$'; }
+  for f in $(find "$r/usr/local" "$r/opt" -xdev -maxdepth 5 -type f \( -path '*/include/python3*/patchlevel.h' \
+             -o -path '*/include/node/node_version.h' -o -path '*/include/php/main/php_version.h' \) 2>/dev/null | head -n 100); do
+    case "$f" in
+      */patchlevel.h) v="$(head -c 65536 "$f" | sed -n 's/^#define[[:space:]]*PY_VERSION[[:space:]]*"\([^"+]*\).*/\1/p' | head -n1)"; n=python ;;
+      */node_version.h) v="$(head -c 65536 "$f" | sed -n 's/^#define[[:space:]]*NODE_\(MAJOR\|MINOR\|PATCH\)_VERSION[[:space:]]*\([0-9]*\).*/\2/p' | head -n3 | paste -sd. -)"; n=nodejs ;;
+      */php_version.h) v="$(head -c 65536 "$f" | sed -n 's/^#define[[:space:]]*PHP_VERSION[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"; n=php ;;
+    esac
+    rt_ok "$v" && printf '%s\t\t%s\truntime\n' "$n" "$v"
+  done
+  for f in "$r"/usr/lib/jvm/*/release "$r"/opt/*/release "$r"/opt/*/*/release; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    v="$(head -c 65536 "$f" | sed -n 's/^JAVA_VERSION="\([^"]*\)".*/\1/p' | head -n1)"
+    impl="$(head -c 65536 "$f" | sed -n 's/^IMPLEMENTOR="\([^"]*\)".*/\1/p' | head -n1)"
+    case "$impl" in
+      "Eclipse Adoptium"*|"Eclipse Foundation"*) key=temurin ;;
+      Amazon*) key=corretto ;;
+      Azul*) key=zulu ;;
+      "Oracle Corporation"*) key=oracle ;;
+      Debian*|Ubuntu*|"Private Build"*|"Red Hat"*|"N/A"|"") continue ;;  # sestavení distribuce = balíček
+      *) key=other ;;
+    esac
+    rt_ok "$v" && printf 'java:%s\t\t%s\truntime\n' "$key" "$v"
+  done
+  for d in "$r"/usr/share/dotnet "$r"/opt/dotnet "$r"/usr/local/share/dotnet; do
+    [ -d "$d/shared" ] && [ ! -L "$d" ] || continue
+    for f in "$d"/shared/Microsoft.NETCore.App/* "$d"/shared/Microsoft.AspNetCore.App/*; do
+      [ -d "$f" ] || continue
+      v="$(basename "$f")"; n=dotnet
+      case "$f" in */Microsoft.AspNetCore.App/*) n=aspnetcore ;; esac
+      rt_ok "$v" && printf '%s\t\t%s\truntime\n' "$n" "$v"
+    done
+  done | head -n 50
+}
+
 collect_lang_packages() {
   { lang_pip; lang_npm; lang_gem; lang_composer; lang_snap; lang_flatpak; } 2>/dev/null
   return 0
@@ -893,6 +938,7 @@ payload() {
     fi
     if [ "$( { [ -r "$CONF" ] && conf BINARIES; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 3: Go / Rust / .NET / conda
       timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_binaries); LANG_MAX=$LANG_MAX; lang_binaries" >>"$pkgs_file" 2>/dev/null || true
+      timeout 10 nice -n 10 bash -c "$(declare -f lang_root lang_runtimes); lang_runtimes" 2>/dev/null | sort -u >>"$pkgs_file" || true  # #678 bod 4
     fi
   fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
