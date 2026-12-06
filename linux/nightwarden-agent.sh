@@ -41,13 +41,16 @@
 #   Java (1.18.0):      knihovny z pom.properties v .jar / .war / .ear (i vnořené: Spring Boot, WEB-INF/lib) pod
 #                       /opt, /srv, /usr/local, /usr/share/java, /var/lib, /var/www jako Maven group:artifact; jen čte
 #                       (ZIP v paměti, python3), bez /home a /root; configure --no-java / install … --no-java vypne
+#   Aplikace (1.19.0):  ručně instalované aplikace (Nextcloud, WordPress + pluginy, Drupal, Joomla, MediaWiki, Moodle,
+#                       phpMyAdmin, Roundcube, Zabbix frontend, GitLab, Grafana, Jenkins) podle souboru s verzí pod
+#                       /opt, /srv, /usr/local, /var/www; jen čte, nic nespouští; configure --no-apps vypne
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.18.0"
+AGENT_VERSION="1.19.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -301,6 +304,96 @@ for d in dirs:
             except Exception:
                 continue
 PY
+}
+
+# #678 bod 2 (1.19.0): ručně nainstalované aplikace pod /opt, /srv, /usr/local, /var/www podle souboru s verzí (pevná
+# tabulka v webapp_one). Jen čte prvních 64 KiB souboru (nic se nespouští, PHP se neinterpretuje), find -xdev bez
+# symlinků, hloubka 6. Výstup: id<TAB><TAB>verze<TAB>webapp (bez cest). Vypnutí: configure --no-apps.
+APPS_MAX=200
+WP_PLUGINS_MAX=500
+
+webapp_ver() {  # $1 = soubor, $2 = sed výraz pro verzi -> verze (jen bezpečné znaky)
+  head -c 65536 "$1" 2>/dev/null | sed -n "$2" | head -n 1 | grep -E '^[0-9][0-9A-Za-z.+~_-]{0,40}$' || true
+}
+
+webapp_one() {  # $1 = soubor se signaturou -> řádky id<TAB><TAB>verze<TAB>webapp
+  local f="$1" v root p slug n=0
+  case "$f" in
+    */wp-includes/version.php)
+      v="$(webapp_ver "$f" "s/^[[:space:]]*\\\$wp_version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'wordpress\t\t%s\twebapp\n' "$v"
+      root="${f%/wp-includes/version.php}"
+      for p in "$root"/wp-content/plugins/*/; do
+        [ -d "$p" ] && [ ! -L "${p%/}" ] || continue
+        slug="$(basename "$p")"
+        printf '%s' "$slug" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,80}$' || continue
+        [ -f "$p$slug.php" ] && [ ! -L "$p$slug.php" ] || continue
+        v="$(webapp_ver "$p$slug.php" 's/^[[:space:]*]*Version:[[:space:]]*\([^[:space:]]*\).*/\1/p')"
+        [ -n "$v" ] && printf 'wordpress-plugin:%s\t\t%s\twebapp\n' "$slug" "$v"
+        n=$((n + 1)); [ "$n" -lt "$WP_PLUGINS_MAX" ] || break
+      done ;;
+    */core/lib/Drupal.php)
+      v="$(webapp_ver "$f" "s/.*const VERSION[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'drupal\t\t%s\twebapp\n' "$v" ;;
+    */includes/Defines.php)
+      v="$(webapp_ver "$f" "s/.*'MW_VERSION',[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'mediawiki\t\t%s\twebapp\n' "$v" ;;
+    */libraries/classes/Version.php)
+      v="$(webapp_ver "$f" "s/.*const VERSION[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'phpmyadmin\t\t%s\twebapp\n' "$v" ;;
+    */libraries/src/Version.php)
+      v="$(head -c 65536 "$f" 2>/dev/null | sed -n 's/.*const \(MAJOR\|MINOR\|PATCH\)_VERSION[[:space:]]*=[[:space:]]*\([0-9]*\);.*/\2/p' | head -n 3 | paste -sd. -)"
+      printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' && printf 'joomla\t\t%s\twebapp\n' "$v" ;;
+    */program/include/iniset.php)
+      v="$(webapp_ver "$f" "s/.*'RCMAIL_VERSION',[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'roundcube\t\t%s\twebapp\n' "$v" ;;
+    */include/defines.inc.php)
+      v="$(webapp_ver "$f" "s/.*'ZABBIX_VERSION',[[:space:]]*'\([^']*\)'.*/\1/p")"
+      [ -n "$v" ] && printf 'zabbix-frontend\t\t%s\twebapp\n' "$v" ;;
+    */embedded/service/gitlab-rails/VERSION)
+      v="$(webapp_ver "$f" '1s/^\([0-9][^[:space:]]*\).*/\1/p')"
+      [ -n "$v" ] && printf 'gitlab\t\t%s\twebapp\n' "$v" ;;
+    */VERSION)
+      root="${f%/VERSION}"
+      if [ -f "$root/bin/grafana" ] || [ -f "$root/bin/grafana-server" ]; then
+        v="$(webapp_ver "$f" '1s/^v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p')"
+        [ -n "$v" ] && printf 'grafana\t\t%s\twebapp\n' "$v"
+      fi ;;
+    */version.php)
+      if head -c 65536 "$f" 2>/dev/null | grep -q 'OC_VersionString'; then
+        v="$(webapp_ver "$f" "s/.*\\\$OC_VersionString[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p")"
+        [ -n "$v" ] && printf 'nextcloud\t\t%s\twebapp\n' "$v"
+      elif head -c 65536 "$f" 2>/dev/null | grep -q 'MOODLE_INTERNAL'; then
+        v="$(webapp_ver "$f" "s/^[[:space:]]*\\\$release[[:space:]]*=[[:space:]]*'\([0-9][0-9.]*\).*/\1/p")"
+        [ -n "$v" ] && printf 'moodle\t\t%s\twebapp\n' "$v"
+      fi ;;
+    */jenkins.war)
+      command -v python3 >/dev/null 2>&1 || return 0
+      v="$(python3 -I -c 'import sys, zipfile
+try:
+    m = zipfile.ZipFile(sys.argv[1]).read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+except Exception:
+    sys.exit(0)
+for line in m.splitlines():
+    if line.startswith("Jenkins-Version:"):
+        print(line.split(":", 1)[1].strip())
+        break' "$f" 2>/dev/null | grep -E '^[0-9][0-9A-Za-z.+~_-]{0,40}$' || true)"
+      [ -n "$v" ] && printf 'jenkins\t\t%s\twebapp\n' "$v" ;;
+  esac
+  return 0
+}
+
+lang_webapps() {
+  local r base f
+  r="$(lang_root)"
+  for base in /opt /srv /usr/local /var/www; do
+    [ -d "$r$base" ] || continue
+    find "$r$base" -xdev -maxdepth 6 -type f \( -path '*/wp-includes/version.php' -o -path '*/core/lib/Drupal.php' \
+      -o -path '*/includes/Defines.php' -o -path '*/libraries/classes/Version.php' -o -path '*/libraries/src/Version.php' \
+      -o -path '*/program/include/iniset.php' -o -path '*/include/defines.inc.php' -o -name VERSION -o -name version.php \
+      -o -name jenkins.war \) 2>/dev/null
+  done | grep -Ev '/(node_modules|vendor|wp-content)/' | head -n 5000 | while IFS= read -r f; do webapp_one "$f"; done |
+    sort -u | head -n "$((APPS_MAX + WP_PLUGINS_MAX))"
 }
 
 collect_lang_packages() {
@@ -609,6 +702,9 @@ payload() {
   if [ -z "${PCVE_TEST_PKGS:-}" ] || [ -n "${PCVE_TEST_ROOT:-}" ]; then timeout 60 bash -c "$(declare -f lang_root lang_pip lang_npm lang_gem lang_composer lang_snap lang_flatpak collect_lang_packages); LANG_MAX=$LANG_MAX; collect_lang_packages" >>"$pkgs_file" 2>/dev/null || true
     if [ "$( { [ -r "$CONF" ] && conf JAVA; } 2>/dev/null || true)" != 0 ]; then  # #678: Java knihovny (vypnutí --no-java)
       timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_maven); LANG_MAX=$LANG_MAX; lang_maven" >>"$pkgs_file" 2>/dev/null || true
+    fi
+    if [ "$( { [ -r "$CONF" ] && conf APPS; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 2: aplikace (vypnutí --no-apps)
+      timeout 30 nice -n 10 bash -c "$(declare -f lang_root webapp_ver webapp_one lang_webapps); APPS_MAX=$APPS_MAX; WP_PLUGINS_MAX=$WP_PLUGINS_MAX; lang_webapps" >>"$pkgs_file" 2>/dev/null || true
     fi
   fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
@@ -1370,12 +1466,13 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-services) services=0; shift ;;            # #611: bez stavu služeb a portů
       --no-java) java=0; shift ;;                    # #678: bez Java knihoven
+      --no-apps) apps=0; shift ;;                    # #678 bod 2: bez ručně instalovaných aplikací
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1411,8 +1508,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -1540,13 +1637,15 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
       --no-services) services=0; shift ;;
       --java) java=1; shift ;;                        # #678
       --no-java) java=0; shift ;;
+      --apps) apps=1; shift ;;                        # #678 bod 2
+      --no-apps) apps=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1562,7 +1661,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || [ -n "$java" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --auto-update or --auto-update-delay"
+  if [ -n "$apps" ]; then
+    set_conf APPS "$apps"
+    if [ "$apps" = 1 ]; then echo "nightwarden-agent: manually installed applications on (version files under /opt, /srv, /usr/local, /var/www, read-only)"
+    else echo "nightwarden-agent: manually installed applications off"; fi
+  fi
   if [ -n "$java" ]; then
     set_conf JAVA "$java"
     if [ "$java" = 1 ]; then echo "nightwarden-agent: Java libraries on (pom.properties in .jar / .war / .ear, read-only)"
