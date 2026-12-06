@@ -50,13 +50,15 @@
 #                       jen čtení souborů, nic se nespouští; configure --no-binaries vypne
 #   Runtime (1.22.0):   Python, Node.js, PHP, Java (JDK mimo distribuci) a .NET nainstalované mimo balíčky – verze ze
 #                       souborů (hlavičky, „release“, adresáře), nic se nespouští; vypíná se s binárkami
+#   Databáze (1.23.0):  PostgreSQL, MySQL / MariaDB a RabbitMQ mimo balíčky – verze z hlaviček a adresářů pod
+#                       /usr/local a /opt, nic se nespouští; vypíná se s binárkami
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.22.0"
+AGENT_VERSION="1.23.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -599,6 +601,34 @@ lang_runtimes() {
   done | head -n 50
 }
 
+# #678 bod 5 (1.23.0): databáze a fronty mimo balíčky – jen soubory s verzí, nic se nespouští: PostgreSQL
+# (include/pg_config.h nebo include/postgresql/pg_config.h), MySQL / MariaDB (include/mysql/mysql_version.h,
+# docs/INFO_BIN), RabbitMQ (adresář rabbitmq_server-<verze>) pod /usr/local a /opt. Redis a MongoDB mimo balíčky
+# verzi neprozradí bez spuštění – nehlásí se. Výstup jako lang_runtimes (source=runtime). Vypíná se s binárkami.
+lang_databases() {
+  local r f v n
+  r="$(lang_root)"
+  db_ok() { printf '%s' "$1" | grep -Eq '^[0-9][0-9A-Za-z._+-]{0,40}$'; }
+  find "$r/usr/local" "$r/opt" -xdev -maxdepth 6 -type f \( -name pg_config.h -o -name mysql_version.h -o -name INFO_BIN \) 2>/dev/null |
+    grep -v -e "^$r/home/" -e "^$r/root/" | head -n 50 | while IFS= read -r f; do
+    v=""; n=""
+    case "$f" in
+      */pg_config.h) v="$(head -c 65536 "$f" | sed -n 's/^#define[[:space:]]*PG_VERSION[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' | head -n1)"; n=postgresql ;;
+      */mysql_version.h)
+        v="$(head -c 65536 "$f" | sed -n 's/^#define[[:space:]]*MYSQL_SERVER_VERSION[[:space:]]*"\([0-9][0-9.]*\)\(-MariaDB\)\{0,1\}.*/\1\2/p' | head -n1)"
+        case "$v" in *-MariaDB) v="${v%-MariaDB}"; n=mariadb ;; *) n=mysql ;; esac ;;
+      */INFO_BIN)
+        v="$(head -c 65536 "$f" | sed -n 's/^MySQL source \([0-9][0-9.]*\).*/\1/p' | head -n1)"; n=mysql ;;
+    esac
+    db_ok "$v" && printf '%s\t\t%s\truntime\n' "$n" "$v"
+  done
+  for f in "$r"/usr/local/rabbitmq_server-* "$r"/opt/rabbitmq_server-* "$r"/opt/rabbitmq/rabbitmq_server-*; do
+    [ -d "$f" ] && [ ! -L "$f" ] || continue
+    v="${f##*/rabbitmq_server-}"
+    db_ok "$v" && printf 'rabbitmq\t\t%s\truntime\n' "$v"
+  done
+}
+
 collect_lang_packages() {
   { lang_pip; lang_npm; lang_gem; lang_composer; lang_snap; lang_flatpak; } 2>/dev/null
   return 0
@@ -939,6 +969,7 @@ payload() {
     if [ "$( { [ -r "$CONF" ] && conf BINARIES; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 3: Go / Rust / .NET / conda
       timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_binaries); LANG_MAX=$LANG_MAX; lang_binaries" >>"$pkgs_file" 2>/dev/null || true
       timeout 10 nice -n 10 bash -c "$(declare -f lang_root lang_runtimes); lang_runtimes" 2>/dev/null | sort -u >>"$pkgs_file" || true  # #678 bod 4
+      timeout 10 nice -n 10 bash -c "$(declare -f lang_root lang_databases); lang_databases" 2>/dev/null | sort -u >>"$pkgs_file" || true  # #678 bod 5
     fi
   fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
