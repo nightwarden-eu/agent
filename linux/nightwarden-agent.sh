@@ -44,13 +44,15 @@
 #   Aplikace (1.19.0):  ručně instalované aplikace (Nextcloud, WordPress + pluginy, Drupal, Joomla, MediaWiki, Moodle,
 #                       phpMyAdmin, Roundcube, Zabbix frontend, GitLab, Grafana, Jenkins) podle souboru s verzí pod
 #                       /opt, /srv, /usr/local, /var/www; jen čte, nic nespouští; configure --no-apps vypne
+#   Hardware (1.20.0):  výrobce, model, BIOS (verze, datum) a deska z /sys/class/dmi/id, příznak virtuálního stroje;
+#                       sériová čísla ani UUID ne; configure --no-hardware vypne
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.19.0"
+AGENT_VERSION="1.20.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -652,6 +654,33 @@ sshd_settings() {  # -> JSON objekt, nebo null (sshd_config chybí / nečitelný
       printf "}" }'
 }
 
+# --------------------------------------------------------------------------- hardware a firmware (#678, 1.20.0)
+# Jen /sys/class/dmi/id (čitelné bez dmidecode): výrobce a model stroje, BIOS (výrobce, verze, datum), deska. Sériová
+# čísla a UUID se NEČTOU. Hodnoty nejvýš 64 znaků, jen bezpečné znaky. Vypnutí: configure --no-hardware.
+HW_DMI="${PCVE_DMI:-/sys/class/dmi/id}"   # PCVE_DMI jen testy
+
+hw_field() {  # $1 = soubor v DMI -> hodnota bez řídicích znaků (prázdné, když chybí / jen zástupný text výrobce)
+  local v
+  v="$(head -c 256 "$HW_DMI/$1" 2>/dev/null | head -n 1 | tr -cd 'A-Za-z0-9 ._,:/()+-' | cut -c1-64 | sed 's/^ *//; s/ *$//')"
+  case "$v" in "To be filled by O.E.M."|"To Be Filled By O.E.M."|"Default string"|"Not Specified"|"System Product Name"|"None") v="" ;; esac
+  printf '%s' "$v"
+}
+
+hardware_json() {  # sekce "hardware" (null = vypnuto / bez DMI)
+  local conf_v="" vendor model virt
+  [ -r "$CONF" ] && conf_v="$(conf HARDWARE 2>/dev/null || true)"
+  if [ "$conf_v" = 0 ] || [ ! -d "$HW_DMI" ]; then printf 'null'; return; fi
+  vendor="$(hw_field sys_vendor)"; model="$(hw_field product_name)"
+  case "$vendor $model" in
+    *QEMU*|*KVM*|*VMware*|*"Microsoft Corporation Virtual Machine"*|*Xen*|*innotek*|*VirtualBox*|*"Amazon EC2"*|*Google*|*Parallels*|*OpenStack*|*DigitalOcean*|*Hetzner*vServer*) virt=true ;;
+    *) virt=false ;;
+  esac
+  printf '{"vendor":%s,"model":%s,"version":%s,"virtual":%s,"bios":{"vendor":%s,"version":%s,"date":%s,"release":%s},"board":{"vendor":%s,"name":%s}}' \
+    "$(jstr "$vendor")" "$(jstr "$model")" "$(jstr "$(hw_field product_version)")" "$virt" \
+    "$(jstr "$(hw_field bios_vendor)")" "$(jstr "$(hw_field bios_version)")" "$(jstr "$(hw_field bios_date)")" \
+    "$(jstr "$(hw_field bios_release)")" "$(jstr "$(hw_field board_vendor)")" "$(jstr "$(hw_field board_name)")"
+}
+
 services_json() {  # sekce "services" hlášení (null = vypnuto / nezjištěno)
   local v="" first f
   [ -r "$CONF" ] && v="$(conf SERVICES 2>/dev/null || true)"
@@ -735,7 +764,9 @@ payload() {
   printf '"livepatch":{"active":'
   livepatch_active | json_list 20 '^[A-Za-z0-9][A-Za-z0-9_.-]*$'
   printf ',"status":%s},' "$(jstr "$(livepatch_status)")"
-  printf '"services":'
+  printf '"hardware":'
+  hardware_json
+  printf ',"services":'
   services_json
   printf ',"packages":'
   if [ -s "$pkgs_file" ]; then packages_json "${fmt:-none}" <"$pkgs_file"; else printf '[]'; fi
@@ -1466,13 +1497,14 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-services) services=0; shift ;;            # #611: bez stavu služeb a portů
       --no-java) java=0; shift ;;                    # #678: bez Java knihoven
       --no-apps) apps=0; shift ;;                    # #678 bod 2: bez ručně instalovaných aplikací
+      --no-hardware) hardware=0; shift ;;            # #678: bez výrobce, modelu a BIOSu
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1508,8 +1540,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -1637,7 +1669,7 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
@@ -1646,6 +1678,8 @@ configure_agent() {
       --no-java) java=0; shift ;;
       --apps) apps=1; shift ;;                        # #678 bod 2
       --no-apps) apps=0; shift ;;
+      --hardware) hardware=1; shift ;;                # #678 BIOS / firmware
+      --no-hardware) hardware=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1661,7 +1695,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --auto-update or --auto-update-delay"
+  if [ -n "$hardware" ]; then
+    set_conf HARDWARE "$hardware"
+    if [ "$hardware" = 1 ]; then echo "nightwarden-agent: hardware on (vendor, model, BIOS from /sys/class/dmi, no serial numbers)"
+    else echo "nightwarden-agent: hardware off"; fi
+  fi
   if [ -n "$apps" ]; then
     set_conf APPS "$apps"
     if [ "$apps" = 1 ]; then echo "nightwarden-agent: manually installed applications on (version files under /opt, /srv, /usr/local, /var/www, read-only)"
