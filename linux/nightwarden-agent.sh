@@ -46,13 +46,15 @@
 #                       /opt, /srv, /usr/local, /var/www; jen čte, nic nespouští; configure --no-apps vypne
 #   Hardware (1.20.0):  výrobce, model, BIOS (verze, datum) a deska z /sys/class/dmi/id, příznak virtuálního stroje;
 #                       sériová čísla ani UUID ne; configure --no-hardware vypne
+#   Binárky (1.21.0):   Go (buildinfo + verze Go), Rust (cargo auditable), .NET (*.deps.json), conda (conda-meta) –
+#                       jen čtení souborů, nic se nespouští; configure --no-binaries vypne
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.20.0"
+AGENT_VERSION="1.21.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -398,6 +400,160 @@ lang_webapps() {
     sort -u | head -n "$((APPS_MAX + WP_PLUGINS_MAX))"
 }
 
+# #678 bod 3 (1.21.0): samostatné binárky Go (buildinfo, i verze Go = stdlib) a Rust (jen cargo auditable, sekce
+# .dep-v0) v /usr/local/{bin,sbin}, /opt, /srv; .NET (*.deps.json -> NuGet) a conda (conda-meta/*.json) pod /opt, /srv,
+# /var/www, /usr/local. Jen čtení přes python3 -I (mmap, ELF sekce) – nic se nespouští. Bez /home a /root, jeden FS,
+# symlinky ne, binárka do 256 MB, nejvýš 300 binárek a LANG_MAX položek, 50 s. Vypnutí: configure --no-binaries.
+lang_binaries() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -I - "$(lang_root)" "$LANG_MAX" <<'PY'
+import json, mmap, os, re, stat, struct, sys, time, zlib
+root, max_items = sys.argv[1], int(sys.argv[2])
+skip = ("/home", "/root", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/lib/docker", "/var/lib/containers")
+deadline, seen, files = time.monotonic() + 50, set(), 0
+OK = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._~/+@-]{0,200}$")
+OKV = re.compile(r"^[0-9][0-9A-Za-z.+_~-]{0,80}$")
+
+def emit(name, ver, kind):
+    ver = ver[1:] if kind == "go" and ver.startswith("v") else ver
+    if OK.match(name) and OKV.match(ver) and (kind, name, ver) not in seen and len(seen) < max_items:
+        seen.add((kind, name, ver))
+        print(f"{name}\t\t{ver}\t{kind}")
+
+def walk(top, depth):
+    base = root + top
+    try:
+        dev = os.lstat(base).st_dev
+    except OSError:
+        return
+    for cur, dirs, names in os.walk(base):
+        rel = cur[len(root):] or "/"
+        if rel.count("/") - top.count("/") >= depth:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if not (rel.rstrip("/") + "/" + d).startswith(skip)]
+        for n in names:
+            p = os.path.join(cur, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_dev == dev:
+                yield p, n, st
+
+def elf_sections(m):
+    """ELF64/32 little-endian -> {název sekce: (offset, velikost)}"""
+    if m[:4] != b"\x7fELF" or m[5] != 1:
+        return {}
+    is64 = m[4] == 2
+    if is64:
+        shoff, = struct.unpack_from("<Q", m, 0x28); shentsize, shnum, shstrndx = struct.unpack_from("<HHH", m, 0x3A)
+    else:
+        shoff, = struct.unpack_from("<I", m, 0x20); shentsize, shnum, shstrndx = struct.unpack_from("<HHH", m, 0x2E)
+    if not shoff or shnum > 4096 or shstrndx >= shnum:
+        return {}
+    def sh(i):
+        o = shoff + i * shentsize
+        if is64:
+            name, _t, _f, _a, off, size = struct.unpack_from("<IIQQQQ", m, o)
+        else:
+            name, _t, _f, _a, off, size = struct.unpack_from("<IIIIII", m, o)
+        return name, off, size
+    _, stroff, strsize = sh(shstrndx)
+    out = {}
+    for i in range(shnum):
+        name, off, size = sh(i)
+        end = m.find(b"\0", stroff + name, stroff + strsize)
+        out[m[stroff + name:end].decode("ascii", "replace")] = (off, size)
+    return out
+
+def varint(b, i):
+    n = shift = 0
+    while True:
+        c = b[i]; i += 1
+        n |= (c & 0x7F) << shift
+        if not c & 0x80:
+            return n, i
+        shift += 7
+        if shift > 35:
+            raise ValueError
+
+def binary(path):
+    with open(path, "rb") as f:
+        m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            secs = elf_sections(m)
+            if ".dep-v0" in secs:  # Rust cargo auditable: zlib JSON se seznamem crates
+                off, size = secs[".dep-v0"]
+                if size < (8 << 20):
+                    data = json.loads(zlib.decompress(m[off:off + size], bufsize=1 << 20)[: 16 << 20])
+                    for p in data.get("packages", [])[:2000]:
+                        if p.get("source") == "crates.io":
+                            emit(str(p.get("name", "")), str(p.get("version", "")), "cargo")
+            off = secs.get(".go.buildinfo", (None, 0))[0]
+            at = off if off is not None and m[off:off + 14] == b"\xff Go buildinf:" else -1
+            if at < 0 or not m[at + 15] & 2:  # jen formát Go >= 1.18 (inline řetězce)
+                return
+            i = at + 32
+            ln, i = varint(m, i)
+            go = m[i:i + ln].decode("utf-8", "replace"); i += ln
+            ln, i = varint(m, i)
+            mod = m[i:i + ln][16:-16].decode("utf-8", "replace")
+        finally:
+            m.close()
+    if go.startswith("go"):
+        emit("stdlib", go[2:].split(" ")[0], "go")
+    last = None
+    for line in mod.splitlines()[:5000]:
+        parts = line.split("\t")
+        if parts[0] in ("mod", "dep") and len(parts) >= 3:
+            last = parts[1]
+            if parts[2] != "(devel)":
+                emit(parts[1], parts[2], "go")
+        elif parts[0] == "=>" and last and len(parts) >= 3:  # replace: platí verze náhrady
+            emit(last, parts[2], "go")
+
+# Go / Rust: spustitelné soubory mimo balíčky distribuce
+for top, depth in (("/usr/local/bin", 1), ("/usr/local/sbin", 1), ("/opt", 4), ("/srv", 4)):
+    for p, n, st in walk(top, depth):
+        if time.monotonic() > deadline or files >= 300:
+            break
+        if not st.st_mode & 0o111 or st.st_size < 64 or st.st_size > (256 << 20):
+            continue
+        files += 1
+        try:
+            binary(p)
+        except Exception:
+            continue
+# .NET: *.deps.json aplikací (balíčky NuGet)
+for top in ("/opt", "/srv", "/var/www", "/usr/local"):
+    for p, n, st in walk(top, 5):
+        if time.monotonic() > deadline:
+            break
+        if not n.endswith(".deps.json") or st.st_size > (4 << 20):
+            continue
+        try:
+            libs = json.loads(open(p, "rb").read()).get("libraries", {})
+        except Exception:
+            continue
+        for key, lib in list(libs.items())[:3000]:
+            if isinstance(lib, dict) and lib.get("type") == "package" and "/" in key:
+                name, ver = key.split("/", 1)
+                emit(name, ver, "nuget")
+# conda: conda-meta/*.json (jen inventář – OSV conda nemá)
+for top in ("/opt", "/usr/local"):
+    for p, n, st in walk(top, 5):
+        if time.monotonic() > deadline:
+            break
+        if not (n.endswith(".json") and os.path.basename(os.path.dirname(p)) == "conda-meta") or st.st_size > (1 << 20):
+            continue
+        try:
+            meta = json.loads(open(p, "rb").read())
+        except Exception:
+            continue
+        emit(str(meta.get("name", "")), str(meta.get("version", "")), "conda")
+PY
+}
+
 collect_lang_packages() {
   { lang_pip; lang_npm; lang_gem; lang_composer; lang_snap; lang_flatpak; } 2>/dev/null
   return 0
@@ -734,6 +890,9 @@ payload() {
     fi
     if [ "$( { [ -r "$CONF" ] && conf APPS; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 2: aplikace (vypnutí --no-apps)
       timeout 30 nice -n 10 bash -c "$(declare -f lang_root webapp_ver webapp_one lang_webapps); APPS_MAX=$APPS_MAX; WP_PLUGINS_MAX=$WP_PLUGINS_MAX; lang_webapps" >>"$pkgs_file" 2>/dev/null || true
+    fi
+    if [ "$( { [ -r "$CONF" ] && conf BINARIES; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 3: Go / Rust / .NET / conda
+      timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_binaries); LANG_MAX=$LANG_MAX; lang_binaries" >>"$pkgs_file" 2>/dev/null || true
     fi
   fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
@@ -1497,7 +1656,7 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1 binaries=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1505,6 +1664,7 @@ install_agent() {
       --no-java) java=0; shift ;;                    # #678: bez Java knihoven
       --no-apps) apps=0; shift ;;                    # #678 bod 2: bez ručně instalovaných aplikací
       --no-hardware) hardware=0; shift ;;            # #678: bez výrobce, modelu a BIOSu
+      --no-binaries) binaries=0; shift ;;            # #678 bod 3: bez Go / Rust / .NET / conda
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1540,8 +1700,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\nBINARIES=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" "$binaries" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -1669,7 +1829,7 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware="" binaries=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
@@ -1680,6 +1840,8 @@ configure_agent() {
       --no-apps) apps=0; shift ;;
       --hardware) hardware=1; shift ;;                # #678 BIOS / firmware
       --no-hardware) hardware=0; shift ;;
+      --binaries) binaries=1; shift ;;                # #678 bod 3
+      --no-binaries) binaries=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1695,7 +1857,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || [ -n "$binaries" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --binaries / --no-binaries, --auto-update or --auto-update-delay"
+  if [ -n "$binaries" ]; then
+    set_conf BINARIES "$binaries"
+    if [ "$binaries" = 1 ]; then echo "nightwarden-agent: Go / Rust / .NET / conda components on (read-only, nothing is run)"
+    else echo "nightwarden-agent: Go / Rust / .NET / conda components off"; fi
+  fi
   if [ -n "$hardware" ]; then
     set_conf HARDWARE "$hardware"
     if [ "$hardware" = 1 ]; then echo "nightwarden-agent: hardware on (vendor, model, BIOS from /sys/class/dmi, no serial numbers)"
