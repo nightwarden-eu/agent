@@ -52,13 +52,15 @@
 #                       souborů (hlavičky, „release“, adresáře), nic se nespouští; vypíná se s binárkami
 #   Databáze (1.23.0):  PostgreSQL, MySQL / MariaDB a RabbitMQ mimo balíčky – verze z hlaviček a adresářů pod
 #                       /usr/local a /opt, nic se nespouští; vypíná se s binárkami
+#   Stroj (1.24.0):     stav ochran CPU (/sys/…/cpu/vulnerabilities), výrobce / model / mikrokód CPU, moduly DKMS a zdroje
+#                       balíčků (apt / yum: jen hostname, suite, trusted / gpgcheck / enabled); configure --no-host-checks
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.23.0"
+AGENT_VERSION="1.24.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -897,6 +899,104 @@ hw_field() {  # $1 = soubor v DMI -> hodnota bez řídicích znaků (prázdné, 
   printf '%s' "$v"
 }
 
+# --------------------------------------------------------------------------- stroj: CPU, zdroje balíčků (#678 bod 6, 1.24.0)
+# Jen čtení: /sys/devices/system/cpu/vulnerabilities/* (stav ochran), z /proc/cpuinfo výrobce, model a revize mikrokódu
+# (první CPU), zdroje balíčků z /etc/apt/sources.list{,.d/*.list,.d/*.sources} a /etc/yum.repos.d/*.repo – z URL jen
+# hostname (bez uživatele, hesla, cesty a query), suite, trusted / gpgcheck / enabled. Moduly DKMS jako balíčky
+# (source=dkms). Nic se nespouští. Vypnutí: configure --no-host-checks.
+HOST_SYS="${PCVE_SYS:-/sys}"   # PCVE_SYS jen testy
+
+host_url_host() {  # URL -> jen hostname (bez schématu, uživatele, hesla, portu, cesty)
+  printf '%s' "$1" | sed -e 's#^[A-Za-z0-9+.-]*://##' -e 's#/.*$##' -e 's#^.*@##' -e 's#:[0-9]*$##' |
+    tr 'A-Z' 'a-z' | grep -E '^[a-z0-9][a-z0-9.-]{0,252}$' || true
+}
+
+host_repos() {  # řádky: typ<TAB>host<TAB>suite<TAB>trusted(0/1)<TAB>enabled(0/1)
+  local r f
+  r="$(lang_root)"
+  for f in "$r"/etc/apt/sources.list "$r"/etc/apt/sources.list.d/*.list; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    head -c 262144 "$f" | sed 's/#.*$//' | awk '$1 == "deb" {
+        opts = ""; i = 2
+        if ($2 ~ /^\[/) { while (i <= NF && opts !~ /\]$/) { opts = opts " " $i; i++ } }
+        uri = $i; suite = $(i + 1); tr = (opts ~ /trusted=yes/) ? 1 : 0
+        print uri "\t" suite "\t" tr }' | while IFS=$'\t' read -r uri suite tr; do
+      printf 'apt\t%s\t%s\t%s\t1\n' "$(host_url_host "$uri")" "$suite" "$tr"
+    done
+  done
+  for f in "$r"/etc/apt/sources.list.d/*.sources; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    head -c 262144 "$f" | awk 'BEGIN { RS = ""; FS = "\n" } {
+        uris = ""; suites = ""; tr = 0; en = 1
+        for (i = 1; i <= NF; i++) {
+          line = $i; sub(/#.*$/, "", line)
+          if (line ~ /^[Uu][Rr][Ii][Ss]:/) { sub(/^[^:]*:[ \t]*/, "", line); uris = line }
+          else if (line ~ /^[Ss]uites:/) { sub(/^[^:]*:[ \t]*/, "", line); suites = line }
+          else if (line ~ /^[Tt]rusted:[ \t]*yes/) tr = 1
+          else if (line ~ /^[Ee]nabled:[ \t]*no/) en = 0
+        }
+        n = split(uris, u, /[ \t]+/); split(suites, s, /[ \t]+/)
+        for (j = 1; j <= n; j++) if (u[j] != "") print u[j] "\t" s[1] "\t" tr "\t" en }' |
+      while IFS=$'\t' read -r uri suite tr en; do
+        printf 'apt\t%s\t%s\t%s\t%s\n' "$(host_url_host "$uri")" "$suite" "$tr" "$en"
+      done
+  done
+  for f in "$r"/etc/yum.repos.d/*.repo; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    head -c 262144 "$f" | awk -F '=' '
+      function flush() { if (sec != "" && url != "") print url "\t" sec "\t" (gpg == "0" ? 1 : 0) "\t" (en == "0" ? 0 : 1) }
+      /^[ \t]*\[/ { flush(); sec = $0; gsub(/[][ \t]/, "", sec); url = ""; gpg = ""; en = ""; next }
+      /^[ \t]*(baseurl|mirrorlist|metalink)[ \t]*=/ { if (url == "") { v = $0; sub(/^[^=]*=[ \t]*/, "", v); split(v, a, /[ \t]+/); url = a[1] } }
+      /^[ \t]*gpgcheck[ \t]*=/ { v = $2; gsub(/[ \t]/, "", v); gpg = v }
+      /^[ \t]*enabled[ \t]*=/ { v = $2; gsub(/[ \t]/, "", v); en = v }
+      END { flush() }' | while IFS=$'\t' read -r uri sec untrusted en; do
+      printf 'yum\t%s\t%s\t%s\t%s\n' "$(host_url_host "$uri")" "$sec" "$untrusted" "$en"
+    done
+  done
+}
+
+host_json() {  # sekce "host" (null = vypnuto)
+  local conf_v="" f name val first cpu vendor model mc
+  [ -r "$CONF" ] && conf_v="$(conf HOSTCHECKS 2>/dev/null || true)"
+  if [ "$conf_v" = 0 ]; then printf 'null'; return; fi
+  cpu="${SVC_PROC:-/proc}/cpuinfo"
+  vendor="$(head -c 65536 "$cpu" 2>/dev/null | sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' | head -n1 | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40 || true)"
+  model="$(head -c 65536 "$cpu" 2>/dev/null | sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' | head -n1 | tr -cd 'A-Za-z0-9 ._@()/+-' | cut -c1-80 || true)"
+  mc="$(head -c 65536 "$cpu" 2>/dev/null | sed -n 's/^microcode[[:space:]]*:[[:space:]]*//p' | head -n1 | grep -E '^0x[0-9a-fA-F]{1,16}$' || true)"
+  printf '{"cpu":{"vendor":%s,"model":%s,"microcode":%s,"vulnerabilities":{' "$(jstr "$vendor")" "$(jstr "$model")" "$(jstr "$mc")"
+  first=1
+  for f in "$HOST_SYS"/devices/system/cpu/vulnerabilities/*; do
+    [ -f "$f" ] || continue
+    name="${f##*/}"
+    printf '%s' "$name" | grep -Eq '^[a-z0-9_]{1,40}$' || continue
+    val="$(head -c 512 "$f" 2>/dev/null | head -n1 | tr -cd 'A-Za-z0-9 ._,:;()/+=-' | cut -c1-120 || true)"
+    [ -n "$first" ] || printf ','; first=""
+    printf '%s:%s' "$(jstr "$name")" "$(jstr "$val")"
+  done
+  printf '}},"repos":['
+  first=1
+  while IFS=$'\t' read -r typ h suite tr en; do
+    [ -n "$h" ] || continue
+    printf '%s' "$suite" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,80}$' || suite=""
+    [ -n "$first" ] || printf ','; first=""
+    printf '{"type":%s,"host":%s,"suite":%s,"unsigned":%s,"enabled":%s}' "$(jstr "$typ")" "$(jstr "$h")" \
+      "$(jstr "$suite")" "$([ "$tr" = 1 ] && echo true || echo false)" "$([ "$en" = 0 ] && echo false || echo true)"
+  done < <(timeout 10 bash -c "$(declare -f lang_root host_url_host host_repos); host_repos" 2>/dev/null | sort -u | head -n 100)
+  printf ']}'
+}
+
+lang_dkms() {  # /var/lib/dkms/<modul>/<verze>/ -> modul<TAB><TAB>verze<TAB>dkms
+  local r d m v
+  r="$(lang_root)"
+  for d in "$r"/var/lib/dkms/*/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; v="${d##*/}"; m="${d%/*}"; m="${m##*/}"
+    printf '%s' "$m" | grep -Eq '^[a-z0-9][a-z0-9_.-]{0,60}$' || continue
+    printf '%s' "$v" | grep -Eq '^[0-9][0-9A-Za-z._+~-]{0,60}$' || continue
+    printf '%s\t\t%s\tdkms\n' "$m" "$v"
+  done | sort -u | head -n 50
+}
+
 hardware_json() {  # sekce "hardware" (null = vypnuto / bez DMI)
   local conf_v="" vendor model virt
   [ -r "$CONF" ] && conf_v="$(conf HARDWARE 2>/dev/null || true)"
@@ -971,6 +1071,9 @@ payload() {
       timeout 10 nice -n 10 bash -c "$(declare -f lang_root lang_runtimes); lang_runtimes" 2>/dev/null | sort -u >>"$pkgs_file" || true  # #678 bod 4
       timeout 10 nice -n 10 bash -c "$(declare -f lang_root lang_databases); lang_databases" 2>/dev/null | sort -u >>"$pkgs_file" || true  # #678 bod 5
     fi
+    if [ "$( { [ -r "$CONF" ] && conf HOSTCHECKS; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 6: moduly DKMS
+      timeout 10 bash -c "$(declare -f lang_root lang_dkms); lang_dkms" >>"$pkgs_file" 2>/dev/null || true
+    fi
   fi
   printf '{"agent":{"version":%s,"platform":"linux","interval":%s,"containers":%s,"auto_update":{"mode":%s,"delay":%d,"last":%s}},' \
     "$(jstr "$AGENT_VERSION")" "$(jstr "$(current_interval)")" "$(jstr "$(current_containers)")" \
@@ -1002,6 +1105,8 @@ payload() {
   printf ',"status":%s},' "$(jstr "$(livepatch_status)")"
   printf '"hardware":'
   hardware_json
+  printf ',"host":'
+  host_json
   printf ',"services":'
   services_json
   printf ',"packages":'
@@ -1733,7 +1838,7 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1 binaries=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1 binaries=1 hostchecks=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1742,6 +1847,7 @@ install_agent() {
       --no-apps) apps=0; shift ;;                    # #678 bod 2: bez ručně instalovaných aplikací
       --no-hardware) hardware=0; shift ;;            # #678: bez výrobce, modelu a BIOSu
       --no-binaries) binaries=0; shift ;;            # #678 bod 3: bez Go / Rust / .NET / conda
+      --no-host-checks) hostchecks=0; shift ;;       # #678 bod 6: bez CPU, DKMS a zdrojů balíčků
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1777,8 +1883,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\nBINARIES=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" "$binaries" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\nBINARIES=%s\nHOSTCHECKS=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" "$binaries" "$hostchecks" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -1906,7 +2012,7 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware="" binaries=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware="" binaries="" hostchecks=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
@@ -1919,6 +2025,8 @@ configure_agent() {
       --no-hardware) hardware=0; shift ;;
       --binaries) binaries=1; shift ;;                # #678 bod 3
       --no-binaries) binaries=0; shift ;;
+      --host-checks) hostchecks=1; shift ;;           # #678 bod 6
+      --no-host-checks) hostchecks=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -1934,7 +2042,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || [ -n "$binaries" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --binaries / --no-binaries, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || [ -n "$binaries" ] || [ -n "$hostchecks" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --binaries / --no-binaries, --host-checks / --no-host-checks, --auto-update or --auto-update-delay"
+  if [ -n "$hostchecks" ]; then
+    set_conf HOSTCHECKS "$hostchecks"
+    if [ "$hostchecks" = 1 ]; then echo "nightwarden-agent: host checks on (CPU mitigations, DKMS modules, package sources; read-only)"
+    else echo "nightwarden-agent: host checks off"; fi
+  fi
   if [ -n "$binaries" ]; then
     set_conf BINARIES "$binaries"
     if [ "$binaries" = 1 ]; then echo "nightwarden-agent: Go / Rust / .NET / conda components on (read-only, nothing is run)"
