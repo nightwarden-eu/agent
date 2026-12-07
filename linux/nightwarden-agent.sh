@@ -54,13 +54,15 @@
 #                       /usr/local a /opt, nic se nespouští; vypíná se s binárkami
 #   Stroj (1.24.0):     stav ochran CPU (/sys/…/cpu/vulnerabilities), výrobce / model / mikrokód CPU, moduly DKMS a zdroje
 #                       balíčků (apt / yum: jen hostname, suite, trusted / gpgcheck / enabled); configure --no-host-checks
+#   Webserver (1.25.0): zapnuté moduly Apache (LoadModule) / nginx (load_module) a rozšíření PHP (conf.d/*.ini) jen
+#                       z konfigurace, rozšíření z PECL s verzí z registru pear; vypíná se s --no-apps
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.24.0"
+AGENT_VERSION="1.25.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -997,6 +999,86 @@ lang_dkms() {  # /var/lib/dkms/<modul>/<verze>/ -> modul<TAB><TAB>verze<TAB>dkms
   done | sort -u | head -n 50
 }
 
+# --------------------------------------------------------------------------- moduly webserveru a PHP (#678 bod 5b, 1.25.0)
+# Jen čtení konfigurace, nic se nespouští (ani apache2ctl -M, nginx -V, php -m): které moduly Apache / nginx a rozšíření
+# PHP jsou zapnuté. Moduly z balíčků distribuce už v inventáři jsou (balíček); tady jen jméno a příznak „mimo /usr/lib*“
+# (ručně zkompilovaný modul). Rozšíření z PECL (registr pear) s verzí jako balíčky source=pecl. Vypíná se s --no-apps.
+WEBMODS_MAX=200
+
+web_modules() {  # řádky: apache|nginx<TAB>jméno<TAB>local(0/1) nebo php<TAB>rozšíření<TAB>verze PHP<TAB>SAPI
+  local r f d v sapi
+  r="$(lang_root)"
+  for f in "$r"/etc/apache2/mods-enabled/*.load "$r"/etc/httpd/conf.modules.d/*.conf "$r"/etc/httpd/conf/httpd.conf; do
+    [ -f "$f" ] || continue
+    head -c 262144 "$f" | sed 's/#.*$//' | awk '$1 == "LoadModule" && NF >= 3 {
+      loc = ($3 ~ /^\// && $3 !~ /^\/usr\/(lib|lib64|libexec|share)\//) ? 1 : 0; print "apache\t" $2 "\t" loc }'
+  done
+  for f in "$r"/etc/nginx/modules-enabled/*.conf "$r"/etc/nginx/nginx.conf; do
+    [ -f "$f" ] || continue
+    head -c 262144 "$f" | sed 's/#.*$//' | awk '$1 == "load_module" {
+      p = $2; gsub(/[";]/, "", p); loc = (p ~ /^\// && p !~ /^\/usr\/(lib|lib64|libexec|share)\//) ? 1 : 0
+      n = split(p, a, "/"); m = a[n]; sub(/\.so$/, "", m); print "nginx\t" m "\t" loc }'
+  done
+  for f in "$r"/etc/php/*/*/conf.d/*.ini "$r"/etc/php.d/*.ini "$r"/etc/opt/remi/php*/php.d/*.ini; do
+    [ -f "$f" ] || continue
+    d="${f%/conf.d/*}"; v=""; sapi=""
+    case "$f" in
+      "$r"/etc/php/*/*/conf.d/*) sapi="${d##*/}"; v="${d%/*}"; v="${v##*/}" ;;
+      "$r"/etc/opt/remi/php*) v="${f#"$r"/etc/opt/remi/php}"; v="${v%%/*}"; v="${v:0:1}.${v:1}" ;;
+    esac
+    head -c 65536 "$f" | sed 's/;.*$//' | sed -n -E 's/^[[:space:]]*(zend_)?extension[[:space:]]*=[[:space:]]*"?([^"[:space:]]+)"?.*$/\2/p' |
+      while IFS= read -r e; do
+        e="${e##*/}"; e="${e%.so}"
+        printf 'php\t%s\t%s\t%s\n' "$e" "$v" "$sapi"
+      done
+  done
+}
+
+webmods_json() {  # sekce "webmods" (null = vypnuto --no-apps)
+  local conf_v="" kind name a b first_a=1 first_n=1 first_p=1
+  [ -r "$CONF" ] && conf_v="$(conf APPS 2>/dev/null || true)"
+  if [ "$conf_v" = 0 ]; then printf 'null'; return; fi
+  local lines
+  lines="$(timeout 10 bash -c "$(declare -f lang_root web_modules); web_modules" 2>/dev/null | sort -u | head -n $((WEBMODS_MAX * 3)) || true)"
+  printf '{"apache":['
+  while IFS=$'\t' read -r kind name a b; do
+    [ "$kind" = apache ] || continue
+    printf '%s' "$name" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || continue
+    [ -n "$first_a" ] || printf ','; first_a=""
+    printf '{"name":%s,"local":%s}' "$(jstr "$name")" "$([ "$a" = 1 ] && echo true || echo false)"
+  done <<<"$lines"
+  printf '],"nginx":['
+  while IFS=$'\t' read -r kind name a b; do
+    [ "$kind" = nginx ] || continue
+    printf '%s' "$name" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || continue
+    [ -n "$first_n" ] || printf ','; first_n=""
+    printf '{"name":%s,"local":%s}' "$(jstr "$name")" "$([ "$a" = 1 ] && echo true || echo false)"
+  done <<<"$lines"
+  printf '],"php":['
+  while IFS=$'\t' read -r kind name a b; do
+    [ "$kind" = php ] || continue
+    printf '%s' "$name" | grep -Eq '^[A-Za-z0-9_.-]{1,64}$' || continue
+    printf '%s' "$a" | grep -Eq '^([0-9]\.[0-9]{1,2})?$' || a=""
+    printf '%s' "$b" | grep -Eq '^[a-z0-9_-]{0,20}$' || b=""
+    [ -n "$first_p" ] || printf ','; first_p=""
+    printf '{"ext":%s,"php":%s,"sapi":%s}' "$(jstr "$name")" "$(jstr "$a")" "$(jstr "$b")"
+  done <<<"$lines"
+  printf ']}'
+}
+
+lang_pecl() {  # registr PECL (pear) -> rozšíření<TAB><TAB>verze<TAB>pecl
+  local r f n v
+  r="$(lang_root)"
+  for f in "$r"/usr/share/php/.registry/.channel.pecl.php.net/*.reg "$r"/usr/share/pear/.registry/.channel.pecl.php.net/*.reg; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    n="${f##*/}"; n="${n%.reg}"
+    printf '%s' "$n" | grep -Eq '^[a-z0-9][a-z0-9_.-]{0,60}$' || continue
+    v="$(head -c 262144 "$f" | grep -o 's:7:"version";a:[0-9]*:{s:7:"release";s:[0-9]*:"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/' || true)"
+    printf '%s' "$v" | grep -Eq '^[0-9][0-9A-Za-z._+~-]{0,40}$' || continue
+    printf '%s\t\t%s\tpecl\n' "$n" "$v"
+  done | sort -u | head -n 100
+}
+
 hardware_json() {  # sekce "hardware" (null = vypnuto / bez DMI)
   local conf_v="" vendor model virt
   [ -r "$CONF" ] && conf_v="$(conf HARDWARE 2>/dev/null || true)"
@@ -1065,6 +1147,7 @@ payload() {
     fi
     if [ "$( { [ -r "$CONF" ] && conf APPS; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 2: aplikace (vypnutí --no-apps)
       timeout 30 nice -n 10 bash -c "$(declare -f lang_root webapp_ver webapp_one lang_webapps); APPS_MAX=$APPS_MAX; WP_PLUGINS_MAX=$WP_PLUGINS_MAX; lang_webapps" >>"$pkgs_file" 2>/dev/null || true
+      timeout 10 bash -c "$(declare -f lang_root lang_pecl); lang_pecl" >>"$pkgs_file" 2>/dev/null || true  # #678 bod 5b
     fi
     if [ "$( { [ -r "$CONF" ] && conf BINARIES; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 3: Go / Rust / .NET / conda
       timeout 60 nice -n 10 bash -c "$(declare -f lang_root lang_binaries); LANG_MAX=$LANG_MAX; lang_binaries" >>"$pkgs_file" 2>/dev/null || true
@@ -1107,6 +1190,8 @@ payload() {
   hardware_json
   printf ',"host":'
   host_json
+  printf ',"webmods":'
+  webmods_json
   printf ',"services":'
   services_json
   printf ',"packages":'

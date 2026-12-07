@@ -1,3 +1,3 @@
-version 1.24.0
+version 1.25.0
 min_from 1.15.0
-sha256 a0983db47783ddc2089cdf57b18c6b04ad3f7debdd67e3bc9ad0fa89b00bb21f linux/nightwarden-agent.sh
+sha256 7abdbcd757d72880e7f292303b60103d673a535e610709c1a70bef9773329984 linux/nightwarden-agent.sh
