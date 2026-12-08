@@ -58,13 +58,15 @@
 #                       z konfigurace, rozšíření z PECL s verzí z registru pear; vypíná se s --no-apps
 #   Hypervizor (1.26.0): hosté Proxmox VE (VM, LXC) a libvirt z konfigurace – jméno, OS, onboot, šablona, běží;
 #                       bez popisů, disků, MAC a cloud-init; configure --no-hypervisor
+#   NAS (1.27.0):       Synology DSM (verze + balíčky z /var/packages) a QNAP (QTS + QPKG) – jen názvy a verze;
+#                       vypíná se s --no-apps
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.26.0"
+AGENT_VERSION="1.27.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -989,6 +991,50 @@ host_json() {  # sekce "host" (null = vypnuto)
   printf ']}'
 }
 
+# --------------------------------------------------------------------------- NAS: Synology DSM a QNAP (#678 bod 9, 1.27.0)
+# Jen čtení: Synology /etc.defaults/VERSION (verze DSM v zápisu NVD 7.2.1-69057-5 jako balíček „dsm“) a balíčky
+# z /var/packages/*/INFO (package, version); QNAP /etc/config/uLinux.conf ([System] Version, Number, Build Number ->
+# „5.1.4.2596 build 20231128“ jako balíček „qts“, QuTS hero se vynechá) a QPKG z /etc/config/qpkg.conf (název, Version).
+# Jen názvy a verze. Vypíná se s --no-apps.
+lang_nas() {  # řádky: jméno<TAB><TAB>verze<TAB>synology|qnap
+  local r f pv build fix n v
+  r="$(lang_root)"
+  if [ -r "$r/etc.defaults/VERSION" ] && [ ! -L "$r/etc.defaults/VERSION" ]; then
+    pv="$(head -c 4096 "$r/etc.defaults/VERSION" | sed -n 's/^productversion="\([0-9.]*\)"$/\1/p' | head -n1)"
+    build="$(head -c 4096 "$r/etc.defaults/VERSION" | sed -n 's/^buildnumber="\([0-9]*\)"$/\1/p' | head -n1)"
+    fix="$(head -c 4096 "$r/etc.defaults/VERSION" | sed -n 's/^smallfixnumber="\([0-9]*\)"$/\1/p' | head -n1)"
+    if printf '%s' "$pv" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$' && [ -n "$build" ]; then
+      case "$pv" in *.*.*) ;; *) pv="$pv.0" ;; esac
+      v="$pv-$build"; [ -n "$fix" ] && [ "$fix" != 0 ] && v="$v-$fix"
+      printf 'dsm\t\t%s\tsynology\n' "$v"
+    fi
+    for f in "$r"/var/packages/*/INFO; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      n="$(head -c 65536 "$f" | sed -n 's/^package="\([^"]*\)"$/\1/p' | head -n1)"
+      v="$(head -c 65536 "$f" | sed -n 's/^version="\([^"]*\)"$/\1/p' | head -n1)"
+      printf '%s' "$n" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$' || continue
+      printf '%s' "$v" | grep -Eq '^[0-9][0-9A-Za-z._+~-]{0,40}$' || continue
+      printf '%s\t\t%s\tsynology\n' "$n" "$v"
+    done
+  fi
+  if [ -r "$r/etc/config/uLinux.conf" ] && [ ! -L "$r/etc/config/uLinux.conf" ]; then
+    head -c 262144 "$r/etc/config/uLinux.conf" | awk -F '=' '
+      /^\[/ { sec = $0; next }
+      sec == "[System]" { k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k); val = $2; gsub(/^[ \t]+|[ \t]+$/, "", val)
+        if (k == "Version") ver = val; else if (k == "Number") num = val; else if (k == "Build Number") b = val
+        else if (k == "Model" && tolower(val) ~ /hero/) hero = 1 }
+      END { if (!hero && ver ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && num ~ /^[0-9]{4}$/ && b ~ /^[0-9]{8}$/)
+              printf "qts\t\t%s.%s build %s\tqnap\n", ver, num, b }'
+    if [ -r "$r/etc/config/qpkg.conf" ] && [ ! -L "$r/etc/config/qpkg.conf" ]; then
+      head -c 1048576 "$r/etc/config/qpkg.conf" | awk -F '=' '
+        function flush() { if (n ~ /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/ && v ~ /^[0-9][0-9A-Za-z._+~-]{0,40}$/) print n "\t\t" v "\tqnap" }
+        /^\[/ { flush(); n = $0; gsub(/[][ \t]/, "", n); v = ""; next }
+        { k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k); if (k == "Version") { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v) } }
+        END { flush() }'
+    fi
+  fi
+}
+
 lang_dkms() {  # /var/lib/dkms/<modul>/<verze>/ -> modul<TAB><TAB>verze<TAB>dkms
   local r d m v
   r="$(lang_root)"
@@ -1209,6 +1255,7 @@ payload() {
     fi
     if [ "$( { [ -r "$CONF" ] && conf APPS; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 2: aplikace (vypnutí --no-apps)
       timeout 30 nice -n 10 bash -c "$(declare -f lang_root webapp_ver webapp_one lang_webapps); APPS_MAX=$APPS_MAX; WP_PLUGINS_MAX=$WP_PLUGINS_MAX; lang_webapps" >>"$pkgs_file" 2>/dev/null || true
+      timeout 10 bash -c "$(declare -f lang_root lang_nas); lang_nas" >>"$pkgs_file" 2>/dev/null || true  # #678 bod 9: DSM / QNAP
       timeout 10 bash -c "$(declare -f lang_root lang_pecl); lang_pecl" >>"$pkgs_file" 2>/dev/null || true  # #678 bod 5b
     fi
     if [ "$( { [ -r "$CONF" ] && conf BINARIES; } 2>/dev/null || true)" != 0 ]; then  # #678 bod 3: Go / Rust / .NET / conda
