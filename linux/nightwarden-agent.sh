@@ -56,13 +56,15 @@
 #                       balíčků (apt / yum: jen hostname, suite, trusted / gpgcheck / enabled); configure --no-host-checks
 #   Webserver (1.25.0): zapnuté moduly Apache (LoadModule) / nginx (load_module) a rozšíření PHP (conf.d/*.ini) jen
 #                       z konfigurace, rozšíření z PECL s verzí z registru pear; vypíná se s --no-apps
+#   Hypervizor (1.26.0): hosté Proxmox VE (VM, LXC) a libvirt z konfigurace – jméno, OS, onboot, šablona, běží;
+#                       bez popisů, disků, MAC a cloud-init; configure --no-hypervisor
 #   Odinstalace:        sudo nightwarden-agent uninstall
 #
 # Závislosti: bash, curl, awk (a správce balíčků distribuce). Konfigurace /etc/nightwarden-agent.conf (jen root).
 set -euo pipefail
 umask 077
 
-AGENT_VERSION="1.25.0"
+AGENT_VERSION="1.26.0"
 CONF="${PCVE_CONF:-/etc/nightwarden-agent.conf}"
 INTERVALS="4h 12h 1d 7d"  # #290: povolené četnosti hlášení (server zná stejný seznam, core.agent.INTERVALS)
 DEFAULT_INTERVAL="1d"
@@ -1079,6 +1081,66 @@ lang_pecl() {  # registr PECL (pear) -> rozšíření<TAB><TAB>verze<TAB>pecl
   done | sort -u | head -n 100
 }
 
+# --------------------------------------------------------------------------- hosté na hypervizoru (#678 bod 7, 1.26.0)
+# Jen čtení konfigurace, nic se nespouští (ani qm / pct / virsh): Proxmox VE /etc/pve/qemu-server/*.conf (VM)
+# a /etc/pve/lxc/*.conf (kontejnery) – jen name / hostname, ostype (+ arch u LXC), onboot, template; libvirt
+# /etc/libvirt/qemu/*.xml – jen <name> a libosinfo os id. Běží = existuje .pid (qemu-server / libvirt) nebo cgroup
+# kontejneru. Neposílá se popis (description bývá s poznámkami / hesly), disky, MAC, IP, cloud-init, args, hookscript.
+# Nejvýš GUESTS_MAX hostů, soubor do 64 KiB. Vypnutí: configure --no-hypervisor.
+GUESTS_MAX=2000
+
+guest_line() {  # platforma kind id name os onboot template running -> JSON objekt (prázdné jméno = nic)
+  local name="$4" os="$5"
+  printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' || return 0
+  printf '%s' "$os" | grep -Eq '^[A-Za-z0-9._:/-]{0,80}$' || os=""
+  printf '{"platform":%s,"kind":%s,"id":%s,"name":%s,"os":%s,"onboot":%s,"template":%s,"running":%s}\n' \
+    "$(jstr "$1")" "$(jstr "$2")" "$(jstr "$3")" "$(jstr "$name")" "$(jstr "$os")" "$6" "$7" "$8"
+}
+
+guests_list() {  # JSON objekty po řádcích
+  local r f id name os onboot tmpl run kind
+  r="$(lang_root)"
+  for kind in vm lxc; do
+    for f in "$r"/etc/pve/"$( [ "$kind" = vm ] && echo qemu-server || echo lxc )"/*.conf; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      id="${f##*/}"; id="${id%.conf}"
+      printf '%s' "$id" | grep -Eq '^[0-9]{1,9}$' || continue
+      # jen hlavní sekce (snímky [název] dál ne)
+      eval "$(head -c 65536 "$f" | awk -F': ' '/^\[/ { exit } { print }' | awk -F': ' '
+        $1 == "name" || $1 == "hostname" { n = $2 } $1 == "ostype" { o = $2 } $1 == "arch" { a = $2 }
+        $1 == "onboot" { b = $2 } $1 == "template" { t = $2 }
+        END { gsub(/[^A-Za-z0-9._-]/, "", n); gsub(/[^A-Za-z0-9._-]/, "", o); gsub(/[^A-Za-z0-9._-]/, "", a)
+              printf "name=%s os=%s%s onboot=%s tmpl=%s\n", n, o, (a != "" ? "/" a : ""), (b == "1" ? "true" : "false"),
+                     (t == "1" ? "true" : "false") }')"
+      run=false
+      if [ "$kind" = vm ]; then [ -f "$r/var/run/qemu-server/$id.pid" ] && run=true
+      else [ -d "$HOST_SYS/fs/cgroup/lxc/$id" ] && run=true; fi
+      guest_line proxmox "$( [ "$kind" = vm ] && echo vm || echo container )" "$id" "$name" "$os" "$onboot" "$tmpl" "$run"
+    done
+  done
+  for f in "$r"/etc/libvirt/qemu/*.xml; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    name="$(head -c 65536 "$f" | sed -n 's:^[[:space:]]*<name>\([^<]*\)</name>.*:\1:p' | head -n 1)"
+    os="$(head -c 65536 "$f" | grep -o '<libosinfo:os id="[^"]*"' | head -n 1 | sed 's/.*id="\([^"]*\)"/\1/' || true)"
+    os="${os#http://}"; os="${os#https://}"
+    run=false; [ -n "$name" ] && [ -f "$r/var/run/libvirt/qemu/$name.pid" ] && run=true
+    guest_line libvirt vm "" "$name" "$os" false false "$run"
+  done
+}
+
+guests_json() {  # sekce "guests" (null = vypnuto)
+  local conf_v="" first=1 line
+  [ -r "$CONF" ] && conf_v="$(conf HYPERVISOR 2>/dev/null || true)"
+  if [ "$conf_v" = 0 ]; then printf 'null'; return; fi
+  printf '['
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [ -n "$first" ] || printf ','; first=""
+    printf '%s' "$line"
+  done < <(timeout 10 bash -c "HOST_SYS=$(printf '%q' "$HOST_SYS"); $(declare -f lang_root jstr guest_line guests_list); guests_list" 2>/dev/null | head -n "$GUESTS_MAX")
+  printf ']'
+}
+
 hardware_json() {  # sekce "hardware" (null = vypnuto / bez DMI)
   local conf_v="" vendor model virt
   [ -r "$CONF" ] && conf_v="$(conf HARDWARE 2>/dev/null || true)"
@@ -1192,6 +1254,8 @@ payload() {
   host_json
   printf ',"webmods":'
   webmods_json
+  printf ',"guests":'
+  guests_json
   printf ',"services":'
   services_json
   printf ',"packages":'
@@ -1923,7 +1987,7 @@ read_key() {  # $1 = --key, $2 = --key-file; výsledek v proměnné KEY_VALUE
 }
 
 install_agent() {
-  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1 binaries=1 hostchecks=1
+  local url="" key="" keyfile="" ca="" offline="" dir="" prefix="" interval="$DEFAULT_INTERVAL" containers=0 services=1 java=1 apps=1 hardware=1 binaries=1 hostchecks=1 hypervisor=1
   local au=off audelay=""
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1933,6 +1997,7 @@ install_agent() {
       --no-hardware) hardware=0; shift ;;            # #678: bez výrobce, modelu a BIOSu
       --no-binaries) binaries=0; shift ;;            # #678 bod 3: bez Go / Rust / .NET / conda
       --no-host-checks) hostchecks=0; shift ;;       # #678 bod 6: bez CPU, DKMS a zdrojů balíčků
+      --no-hypervisor) hypervisor=0; shift ;;        # #678 bod 7: bez seznamu hostů Proxmox / libvirt
       --auto-update) au=on; shift ;;                 # #623: automatické aktualizace (jen podepsané verze)
       --auto-update=remote) au=remote; shift ;;      # … a server je smí vypnout / zapnout na dálku
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
@@ -1968,8 +2033,8 @@ install_agent() {
     fetch_agent "$url" "$ca" same
   fi
   [ -z "$audelay" ] || [[ "$audelay" =~ ^([0-9]|1[0-4])$ ]] || die "--auto-update-delay must be 0–14 (days)"
-  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\nBINARIES=%s\nHOSTCHECKS=%s\n' \
-    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" "$binaries" "$hostchecks" >"$CONF"
+  printf 'URL=%s\nKEY=%s\nCA=%s\nINTERVAL=%s\nCONTAINERS=%s\nSERVICES=%s\nAUTO_UPDATE=%s\nAUTO_UPDATE_DELAY=%s\nJAVA=%s\nAPPS=%s\nHARDWARE=%s\nBINARIES=%s\nHOSTCHECKS=%s\nHYPERVISOR=%s\n' \
+    "$url" "$key" "$ca" "$interval" "$containers" "$services" "$au" "${audelay:-$AU_DEFAULT_DELAY}" "$java" "$apps" "$hardware" "$binaries" "$hostchecks" "$hypervisor" >"$CONF"
   [ "$services" = 0 ] || echo "nightwarden-agent: reports running services and listening ports (read-only); disable: sudo nightwarden-agent configure --no-services"
   chmod 0600 "$CONF"; chown root:root "$CONF"
   if [ -e "$ROOT/etc/$LEGACY.conf" ] || [ -e "$ROOT/usr/local/sbin/$LEGACY" ]; then
@@ -2097,7 +2162,7 @@ set_conf() {  # $1 = klíč, $2 = hodnota: atomicky, 0600 root (ostatní řádky
 }
 
 configure_agent() {
-  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware="" binaries="" hostchecks=""
+  local interval="" containers="" copy="" maxgb="" services="" au="" audelay="" java="" apps="" hardware="" binaries="" hostchecks="" hypervisor=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --services) services=1; shift ;;                # #611
@@ -2112,6 +2177,8 @@ configure_agent() {
       --no-binaries) binaries=0; shift ;;
       --host-checks) hostchecks=1; shift ;;           # #678 bod 6
       --no-host-checks) hostchecks=0; shift ;;
+      --hypervisor) hypervisor=1; shift ;;             # #678 bod 7
+      --no-hypervisor) hypervisor=0; shift ;;
       --auto-update) au="${2:-}"; shift 2 ;;          # #623: on / off / remote
       --auto-update-delay) audelay="${2:-}"; shift 2 ;;
       --containers-copy) copy=1; shift ;;      # 1.13.2 (#622): dočasná kopie obrazu (image save, syft, trivy)
@@ -2127,7 +2194,12 @@ configure_agent() {
   [ "$(id -u)" = 0 ] || die "configure must run as root (sudo)"
   [ -r "$CONF" ] || die "missing $CONF (run: install first)"
   [ -n "$interval" ] || [ -n "$containers" ] || [ -n "$copy" ] || [ -n "$maxgb" ] || [ -n "$services" ] || [ -n "$au" ] ||
-    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || [ -n "$binaries" ] || [ -n "$hostchecks" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --binaries / --no-binaries, --host-checks / --no-host-checks, --auto-update or --auto-update-delay"
+    [ -n "$audelay" ] || [ -n "$java" ] || [ -n "$apps" ] || [ -n "$hardware" ] || [ -n "$binaries" ] || [ -n "$hostchecks" ] || [ -n "$hypervisor" ] || die "nothing to change: use --interval, --containers / --no-containers, --containers-copy / --no-containers-copy, --containers-max-gb, --services / --no-services, --java / --no-java, --apps / --no-apps, --hardware / --no-hardware, --binaries / --no-binaries, --host-checks / --no-host-checks, --hypervisor / --no-hypervisor, --auto-update or --auto-update-delay"
+  if [ -n "$hypervisor" ]; then
+    set_conf HYPERVISOR "$hypervisor"
+    if [ "$hypervisor" = 1 ]; then echo "nightwarden-agent: hypervisor guests on (Proxmox / libvirt config, names and OS only)"
+    else echo "nightwarden-agent: hypervisor guests off"; fi
+  fi
   if [ -n "$hostchecks" ]; then
     set_conf HOSTCHECKS "$hostchecks"
     if [ "$hostchecks" = 1 ]; then echo "nightwarden-agent: host checks on (CPU mitigations, DKMS modules, package sources; read-only)"
