@@ -35,7 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # own source text, also when started as: & ([scriptblock]::Create((irm .../nightwarden-agent.ps1))) -Install ...
 $SelfSource = $MyInvocation.MyCommand.ScriptBlock.ToString()
-$AgentVersion = '1.2.0'
+$AgentVersion = '1.3.0'
 $TaskName = 'NightWarden agent'
 $ProgDir = Join-Path $env:ProgramFiles 'NightWarden'
 $DataDir = Join-Path $env:ProgramData 'NightWarden'
@@ -55,6 +55,53 @@ $RunNotes = @()   # warnings of this run (moved data folder) that every last-run
 
 function Get-RegValue($Path, $Name) {
     try { (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
+}
+
+# Services whose state decides whether some findings apply (IIS: W3SVC, WAS). Read only; same shape as the Linux
+# agent's "services" section (units without ports).
+$WatchedServices = @('W3SVC', 'WAS')
+
+function Get-WatchedServices {
+    $units = @()
+    foreach ($name in $WatchedServices) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if (-not $svc) { continue }
+        $start = "$($svc.StartType)".ToLowerInvariant()
+        $units += [ordered]@{
+            name    = $name
+            active  = $(if ("$($svc.Status)" -eq 'Running') { 'active' } else { 'inactive' })
+            sub     = "$($svc.Status)".ToLowerInvariant()
+            enabled = $(if ($start -eq 'disabled') { 'disabled' } else { 'enabled' })
+        }
+    }
+    [ordered]@{ collected = 'windows-scm'; units = @($units); listeners = @() }
+}
+
+function Get-FileVersion([string]$Path) {
+    try {
+        $v = (Get-Item -LiteralPath $Path -ErrorAction Stop).VersionInfo
+        "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
+    } catch { $null }
+}
+
+function Get-RegFlag($Path, $Name) {
+    $v = Get-RegValue $Path $Name
+    if ($null -eq $v) { return $null }   # not set = Windows default
+    try { [int]$v -ne 0 } catch { $null }
+}
+
+# File versions of components whose fixes replace each other between KBs (System.Web.dll, http.sys) and the HTTP/2
+# switches of HTTP.sys. Only reads version resources and registry values; nothing is executed.
+function Get-WinFiles {
+    $netDir = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' 'InstallPath'
+    if (-not $netDir) { $netDir = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319' }
+    $http = 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters'
+    [ordered]@{
+        system_web      = Get-FileVersion (Join-Path $netDir 'System.Web.dll')
+        http_sys        = Get-FileVersion (Join-Path $env:SystemRoot 'System32\drivers\http.sys')
+        http2_tls       = Get-RegFlag $http 'EnableHttp2Tls'
+        http2_cleartext = Get-RegFlag $http 'EnableHttp2Cleartext'
+    }
 }
 
 function Get-InstalledApps {
@@ -149,6 +196,8 @@ function Get-Payload {
         reboot_reason       = $reboot.reason
         pending_file_rename = $reboot.rename
         last_boot           = Get-LastBoot
+        services            = Get-WatchedServices
+        winfiles            = Get-WinFiles
     }
 }
 

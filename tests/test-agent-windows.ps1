@@ -326,6 +326,21 @@ foreach ($m in $moved) { Remove-Item -LiteralPath $m.FullName -Recurse -Force -E
 Get-ChildItem -LiteralPath $pub -Filter 'nwci-*' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
 Remove-LocalUser -Name $userName
 
+Step 'Report sections: watched services, file versions, HTTP/2 (#969)'
+# Only the collecting functions (read only) are loaded from the agent script; nothing is installed or sent.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Agent, [ref]$null, [ref]$null)
+$want = @('Get-RegValue', 'Get-WatchedServices', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles')
+$defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)
+$WatchedServices = @('W3SVC', 'WAS')
+foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
+$svc = Get-WatchedServices
+Check ($svc.collected -eq 'windows-scm' -and $null -ne $svc.units) 'services: collected windows-scm, units list'
+foreach ($u in $svc.units) { Check ($u.active -in @('active', 'inactive') -and $u.sub -match '^[a-z-]+$') "services: $($u.name) state" }
+$wf = Get-WinFiles
+Check ($wf.http_sys -match '^\d+(\.\d+){3}$') "winfiles: http.sys version ($($wf.http_sys))"
+Check ($null -eq $wf.system_web -or $wf.system_web -match '^\d+(\.\d+){3}$') "winfiles: System.Web.dll version ($($wf.system_web))"
+Check ($null -eq $wf.http2_tls -or $wf.http2_tls -is [bool]) 'winfiles: http2_tls bool or null'
+
 [Environment]::SetEnvironmentVariable('NW_AGENT_TEST_NO_SEND', $null, 'Machine')
 Write-Output ''
 if ($script:failures) { Write-Output "Windows agent: $($script:failures) check(s) failed"; exit 1 }
