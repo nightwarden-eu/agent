@@ -35,7 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # own source text, also when started as: & ([scriptblock]::Create((irm .../nightwarden-agent.ps1))) -Install ...
 $SelfSource = $MyInvocation.MyCommand.ScriptBlock.ToString()
-$AgentVersion = '1.3.0'
+$AgentVersion = '1.4.0'
 $TaskName = 'NightWarden agent'
 $ProgDir = Join-Path $env:ProgramFiles 'NightWarden'
 $DataDir = Join-Path $env:ProgramData 'NightWarden'
@@ -57,24 +57,47 @@ function Get-RegValue($Path, $Name) {
     try { (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
 }
 
-# Services whose state decides whether some findings apply (IIS: W3SVC, WAS). Read only; same shape as the Linux
-# agent's "services" section (units without ports).
-$WatchedServices = @('W3SVC', 'WAS')
+# All services (state, start mode) and listening ports with their process / service. Read only; same shape as the
+# Linux agent's "services" section (#611). Addresses are not sent, only "network" (any / non-loopback) or "local".
+function Get-ListenScope([string]$Address) {
+    if ($Address -eq '::1' -or $Address -like '127.*') { 'local' } else { 'network' }
+}
 
-function Get-WatchedServices {
+function Get-Services {
     $units = @()
-    foreach ($name in $WatchedServices) {
-        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if (-not $svc) { continue }
-        $start = "$($svc.StartType)".ToLowerInvariant()
+    $byPid = @{}
+    $all = @()
+    try { $all = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop) } catch { }
+    foreach ($svc in $all) {
+        $mode = "$($svc.StartMode)".ToLowerInvariant()
         $units += [ordered]@{
-            name    = $name
-            active  = $(if ("$($svc.Status)" -eq 'Running') { 'active' } else { 'inactive' })
-            sub     = "$($svc.Status)".ToLowerInvariant()
-            enabled = $(if ($start -eq 'disabled') { 'disabled' } else { 'enabled' })
+            name    = "$($svc.Name)"
+            active  = $(if ("$($svc.State)" -eq 'Running') { 'active' } else { 'inactive' })
+            sub     = ("$($svc.State)".ToLowerInvariant() -replace '[^a-z]+', '-')
+            enabled = $(switch ($mode) { 'auto' { 'enabled' } 'disabled' { 'disabled' } default { 'manual' } })
         }
+        if ($svc.ProcessId) { $byPid[[int]$svc.ProcessId] = @($byPid[[int]$svc.ProcessId]) + "$($svc.Name)" }
     }
-    [ordered]@{ collected = 'windows-scm'; units = @($units); listeners = @() }
+    $names = @{}
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) { $names[[int]$p.Id] = "$($p.ProcessName)" }
+    $seen = @{}
+    $listeners = @()
+    $sockets = @()
+    try { $sockets += @(Get-NetTCPConnection -State Listen -ErrorAction Stop | ForEach-Object { ,@('tcp', $_) }) } catch { }
+    try { $sockets += @(Get-NetUDPEndpoint -ErrorAction Stop | ForEach-Object { ,@('udp', $_) }) } catch { }
+    foreach ($s in $sockets) {
+        $proto, $ep = $s[0], $s[1]
+        $procId = [int]$ep.OwningProcess
+        $svcs = @($byPid[$procId] | Where-Object { $_ })
+        $unit = $(if ($svcs.Count -eq 1) { $svcs[0] } else { '' })   # svchost with several services: unknown
+        $scope = Get-ListenScope "$($ep.LocalAddress)"
+        $key = "$proto|$($ep.LocalPort)|$scope|$procId"
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $listeners += [ordered]@{ proto = $proto; scope = $scope; port = [int]$ep.LocalPort
+                                  process = "$($names[$procId])"; unit = $unit }
+    }
+    [ordered]@{ collected = 'windows-scm'; units = @($units); listeners = @($listeners) }
 }
 
 function Get-FileVersion([string]$Path) {
@@ -196,7 +219,7 @@ function Get-Payload {
         reboot_reason       = $reboot.reason
         pending_file_rename = $reboot.rename
         last_boot           = Get-LastBoot
-        services            = Get-WatchedServices
+        services            = Get-Services
         winfiles            = Get-WinFiles
     }
 }

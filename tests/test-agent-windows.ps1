@@ -329,13 +329,16 @@ Remove-LocalUser -Name $userName
 Step 'Report sections: watched services, file versions, HTTP/2 (#969)'
 # Only the collecting functions (read only) are loaded from the agent script; nothing is installed or sent.
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Agent, [ref]$null, [ref]$null)
-$want = @('Get-RegValue', 'Get-WatchedServices', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles')
+$want = @('Get-RegValue', 'Get-ListenScope', 'Get-Services', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles')
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)
-$WatchedServices = @('W3SVC', 'WAS')
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
-$svc = Get-WatchedServices
+$svc = Get-Services
 Check ($svc.collected -eq 'windows-scm' -and $null -ne $svc.units) 'services: collected windows-scm, units list'
-foreach ($u in $svc.units) { Check ($u.active -in @('active', 'inactive') -and $u.sub -match '^[a-z-]+$') "services: $($u.name) state" }
+Check (@($svc.units).Count -ge 20) "services: full list ($(@($svc.units).Count) services)"
+Check (@($svc.units | Where-Object { $_.name -eq 'EventLog' -and $_.active -eq 'active' }).Count -eq 1) 'services: EventLog running'
+foreach ($u in $svc.units) { if (-not ($u.active -in @('active', 'inactive') -and $u.sub -match '^[a-z-]+$' -and $u.enabled -in @('enabled', 'manual', 'disabled'))) { Check $false "services: $($u.name) state" } }
+Check (@($svc.listeners | Where-Object { $_.proto -eq 'tcp' -and $_.port -eq 135 }).Count -ge 1) 'listeners: RPC endpoint mapper (tcp 135)'
+foreach ($l in $svc.listeners) { if (-not ($l.scope -in @('network', 'local') -and $l.port -gt 0)) { Check $false "listeners: $($l.proto) $($l.port)" } }
 $wf = Get-WinFiles
 Check ($wf.http_sys -match '^\d+(\.\d+){3}$') "winfiles: http.sys version ($($wf.http_sys))"
 Check ($null -eq $wf.system_web -or $wf.system_web -match '^\d+(\.\d+){3}$') "winfiles: System.Web.dll version ($($wf.system_web))"
