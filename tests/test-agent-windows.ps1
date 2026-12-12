@@ -329,7 +329,7 @@ Remove-LocalUser -Name $userName
 Step 'Report sections: watched services, file versions, HTTP/2 (#969)'
 # Only the collecting functions (read only) are loaded from the agent script; nothing is installed or sent.
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Agent, [ref]$null, [ref]$null)
-$want = @('Get-RegValue', 'Get-ListenScope', 'Get-Services', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles')
+$want = @('Get-RegValue', 'Get-ListenScope', 'Get-Services', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles', 'Get-SqlServers', 'Get-ServerRoles')
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 $svc = Get-Services
@@ -343,6 +343,11 @@ $wf = Get-WinFiles
 Check ($wf.http_sys -match '^\d+(\.\d+){3}$') "winfiles: http.sys version ($($wf.http_sys))"
 Check ($null -eq $wf.system_web -or $wf.system_web -match '^\d+(\.\d+){3}$') "winfiles: System.Web.dll version ($($wf.system_web))"
 Check ($null -eq $wf.http2_tls -or $wf.http2_tls -is [bool]) 'winfiles: http2_tls bool or null'
+$roles = Get-ServerRoles
+Check ($null -eq $roles -or @($roles | Where-Object { "$_" -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*$' }).Count -eq 0) "roles: names ($(@($roles).Count))"
+$sql = @(Get-SqlServers)
+Check ($null -ne $sql) "sqlserver: list ($($sql.Count) instances)"
+foreach ($i in $sql) { Check ("$($i.version)" -match '^\d{2}\.\d+\.\d+\.\d+$') "sqlserver: $($i.instance) version $($i.version)" }
 
 [Environment]::SetEnvironmentVariable('NW_AGENT_TEST_NO_SEND', $null, 'Machine')
 Write-Output ''

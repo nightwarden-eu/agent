@@ -35,7 +35,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # own source text, also when started as: & ([scriptblock]::Create((irm .../nightwarden-agent.ps1))) -Install ...
 $SelfSource = $MyInvocation.MyCommand.ScriptBlock.ToString()
-$AgentVersion = '1.4.0'
+$AgentVersion = '1.6.0'
 $TaskName = 'NightWarden agent'
 $ProgDir = Join-Path $env:ProgramFiles 'NightWarden'
 $DataDir = Join-Path $env:ProgramData 'NightWarden'
@@ -98,6 +98,32 @@ function Get-Services {
                                   process = "$($names[$procId])"; unit = $unit }
     }
     [ordered]@{ collected = 'windows-scm'; units = @($units); listeners = @($listeners) }
+}
+
+# SQL Server instances: build (PatchLevel) and edition from the registry, for matching Microsoft's fixes per servicing
+# line (GDR / CU). Read only; nothing connects to the database.
+function Get-SqlServers {
+    $out = @()
+    $props = $null
+    try { $props = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL' -ErrorAction Stop } catch { return @() }
+    foreach ($p in $props.PSObject.Properties) {
+        if ($p.Name -like 'PS*') { continue }
+        $setup = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$($p.Value)\Setup"
+        $ver = Get-RegValue $setup 'PatchLevel'
+        if (-not $ver) { $ver = Get-RegValue $setup 'Version' }
+        $out += [ordered]@{ instance = "$($p.Name)"; version = "$ver"; edition = "$(Get-RegValue $setup 'Edition')" }
+    }
+    @($out)
+}
+
+# Installed server roles (Windows Server only, ServerManager module): names such as Web-Server, AD-Domain-Services,
+# DNS, DHCP, Hyper-V. Client Windows has no Get-WindowsFeature -> $null. Read only.
+function Get-ServerRoles {
+    if (-not (Get-Command -Name Get-WindowsFeature -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        @(Get-WindowsFeature -ErrorAction Stop | Where-Object { $_.Installed -and "$($_.FeatureType)" -eq 'Role' } |
+          ForEach-Object { "$($_.Name)" })
+    } catch { $null }
 }
 
 function Get-FileVersion([string]$Path) {
@@ -221,6 +247,8 @@ function Get-Payload {
         last_boot           = Get-LastBoot
         services            = Get-Services
         winfiles            = Get-WinFiles
+        sqlserver           = @(Get-SqlServers)
+        roles               = Get-ServerRoles
     }
 }
 
