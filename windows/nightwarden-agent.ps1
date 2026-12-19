@@ -26,6 +26,9 @@ param(
     [Parameter(ParameterSetName = 'Install', Mandatory = $true)][string]$Url,
     [Parameter(ParameterSetName = 'Install')][string]$Key,
     [Parameter(ParameterSetName = 'Install')][string]$CaCertPath,
+    [Parameter(ParameterSetName = 'Install')][Parameter(ParameterSetName = 'Configure', Mandatory = $true)]
+    [ValidateSet('4h', '12h', '1d', '7d')][string]$Interval,
+    [Parameter(ParameterSetName = 'Configure', Mandatory = $true)][switch]$Configure,
     [Parameter(ParameterSetName = 'Repair', Mandatory = $true)][switch]$Repair,
     [Parameter(ParameterSetName = 'Uninstall', Mandatory = $true)][switch]$Uninstall,
     [Parameter(ParameterSetName = 'Payload', Mandatory = $true)][switch]$Payload,
@@ -35,7 +38,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # own source text, also when started as: & ([scriptblock]::Create((irm .../nightwarden-agent.ps1))) -Install ...
 $SelfSource = $MyInvocation.MyCommand.ScriptBlock.ToString()
-$AgentVersion = '1.6.0'
+$AgentVersion = '1.8.0'
 $TaskName = 'NightWarden agent'
 $ProgDir = Join-Path $env:ProgramFiles 'NightWarden'
 $DataDir = Join-Path $env:ProgramData 'NightWarden'
@@ -124,6 +127,16 @@ function Get-ServerRoles {
         @(Get-WindowsFeature -ErrorAction Stop | Where-Object { $_.Installed -and "$($_.FeatureType)" -eq 'Role' } |
           ForEach-Object { "$($_.Name)" })
     } catch { $null }
+}
+
+# Exchange Server (#678 point 8): file version of Bin\ExSetup.exe - unlike the Msi* registry values it includes the
+# installed Security Update. Read only; nothing connects to Exchange.
+function Get-Exchange {
+    $dir = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup' 'MsiInstallPath'
+    if (-not $dir) { return @() }
+    $ver = Get-FileVersion (Join-Path $dir 'Bin\ExSetup.exe')
+    if (-not $ver) { return @() }
+    @([ordered]@{ version = $ver })
 }
 
 function Get-FileVersion([string]$Path) {
@@ -233,8 +246,10 @@ function Get-Payload {
     $hotfixes = @()
     try { $hotfixes = @(Get-HotFix -ErrorAction Stop | ForEach-Object { "$($_.HotFixID)" } | Where-Object { $_ -match '^KB\d+$' }) } catch { }
     $reboot = Get-RebootState
+    $every = '1d'   # #290: report frequency from the configuration (server shows it, "agent silent" follows it)
+    try { $every = Get-ConfiguredInterval (Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json) } catch { }
     [ordered]@{
-        agent      = [ordered]@{ version = $AgentVersion; platform = 'windows' }
+        agent      = [ordered]@{ version = $AgentVersion; platform = 'windows'; interval = $every }
         hostname   = $env:COMPUTERNAME
         machine_id = "$(Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Cryptography' 'MachineGuid')"
         ip         = Get-PrimaryIp
@@ -248,6 +263,7 @@ function Get-Payload {
         services            = Get-Services
         winfiles            = Get-WinFiles
         sqlserver           = @(Get-SqlServers)
+        exchange            = @(Get-Exchange)
         roles               = Get-ServerRoles
     }
 }
@@ -323,7 +339,9 @@ function Set-TlsAndCa($CaFile) {
 # ACL only SYSTEM + Administrators, then replace) and read back. Never printed or logged. Any failure is an error.
 function Save-MachineKey($Cfg, [string]$MachineKey) {
     if ($MachineKey -cnotmatch '^pcve_[0-9a-f]{8}_[A-Za-z0-9_-]{20,64}$') { throw 'the server sent a machine key in an unknown format; it was not saved' }
-    $json = [ordered]@{ Url = "$($Cfg.Url)".TrimEnd('/'); Key = $MachineKey; CaFile = "$($Cfg.CaFile)" } | ConvertTo-Json
+    # #290: keep the chosen report frequency (otherwise the first own machine key would reset it to daily)
+    $json = [ordered]@{ Url = "$($Cfg.Url)".TrimEnd('/'); Key = $MachineKey; CaFile = "$($Cfg.CaFile)"
+                        Interval = (Get-ConfiguredInterval $Cfg) } | ConvertTo-Json
     Write-Protected $ConfigPath $json -Protect
     $check = Read-Config
     if ("$($check.Key)" -cne $MachineKey) { throw "$ConfigPath does not contain the new machine key after writing it" }
@@ -571,15 +589,33 @@ function Write-Protected([string]$Path, [string]$Value, [switch]$Protect) {
     }
 }
 
-function Register-AgentTask {
+# Report frequency (#290): 4h / 12h / 1d (default) / 7d, the same list as the Linux agent and the server
+# (core.agent.INTERVALS). The random delay is shorter for shorter intervals.
+function Get-AgentTrigger([string]$Every) {
+    switch ($Every) {
+        # an explicit duration: without it older Windows repeat for one day only; an infinite one is refused there
+        '4h' { return New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 4) -RepetitionDuration (New-TimeSpan -Days 3650) -RandomDelay (New-TimeSpan -Hours 1) }
+        '12h' { return New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 12) -RepetitionDuration (New-TimeSpan -Days 3650) -RandomDelay (New-TimeSpan -Hours 3) }
+        '7d' { return New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '09:00' -RandomDelay (New-TimeSpan -Hours 6) }
+        default { return New-ScheduledTaskTrigger -Daily -At '09:00' -RandomDelay (New-TimeSpan -Hours 6) }
+    }
+}
+
+function Get-ConfiguredInterval($Cfg) {
+    $v = "$($Cfg.Interval)"
+    if ($v -in @('4h', '12h', '1d', '7d')) { return $v }
+    return '1d'
+}
+
+function Register-AgentTask([string]$Every = '1d') {
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
         -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`" -Run"
-    $trigger = New-ScheduledTaskTrigger -Daily -At '09:00' -RandomDelay (New-TimeSpan -Hours 6)
+    $trigger = Get-AgentTrigger $Every
     $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
-        -Description 'Sends installed software to NightWarden once a day (read only).' -Force | Out-Null
+        -Description "Sends installed software to NightWarden (every $Every, read only)." -Force | Out-Null
 }
 
 function Write-AgentScript {
@@ -631,7 +667,8 @@ function Install-Agent {
             Copy-Item -LiteralPath $CaCertPath -Destination $caFile -Force -ErrorAction Stop
             Protect-Path $caFile
         }
-        $json = [ordered]@{ Url = $Url.TrimEnd('/'); Key = $agentKey; CaFile = $caFile } | ConvertTo-Json
+        $every = $(if ($Interval) { $Interval } else { '1d' })
+        $json = [ordered]@{ Url = $Url.TrimEnd('/'); Key = $agentKey; CaFile = $caFile; Interval = $every } | ConvertTo-Json
         Write-Protected $ConfigPath $json -Protect
         [void](Read-Config)   # what the scheduled task will do: the file must be readable
     } catch {
@@ -639,10 +676,10 @@ function Install-Agent {
         throw $line
     }
     Write-AgentScript
-    Register-AgentTask
+    Register-AgentTask $every
     Remove-Legacy
     foreach ($n in $script:RunNotes) { Write-Output $n }
-    Write-Output "Installed: scheduled task '$TaskName' (daily, SYSTEM). Sending the first report now..."
+    Write-Output "Installed: scheduled task '$TaskName' (every $every, SYSTEM). Sending the first report now..."
     Send-Report
 }
 
@@ -657,16 +694,26 @@ function Repair-Agent {
     }
     try {
         Repair-DataDir
-        [void](Read-Config)
+        $cfg = Read-Config
     } catch {
         $line = Write-RunLog ('FAILED (repair): ' + $_.Exception.Message)
         throw $line
     }
     Write-AgentScript
-    Register-AgentTask
+    Register-AgentTask (Get-ConfiguredInterval $cfg)   # #290: repair keeps the chosen frequency
     Remove-Legacy
     Write-Output "Repaired: $DataDir is readable by SYSTEM and Administrators only. Sending a report now..."
     Send-Report
+}
+
+# -Configure -Interval 12h (#290): change the report frequency of an installed agent; the key and URL stay.
+function Set-AgentInterval {
+    Assert-Admin
+    try { $cfg = Read-Config } catch { throw (Write-RunLog ('FAILED (configure): ' + $_.Exception.Message)) }
+    $json = [ordered]@{ Url = "$($cfg.Url)"; Key = "$($cfg.Key)"; CaFile = "$($cfg.CaFile)"; Interval = $Interval } | ConvertTo-Json
+    Write-Protected $ConfigPath $json -Protect
+    Register-AgentTask $Interval
+    Write-Output "Report frequency: every $Interval (scheduled task '$TaskName' updated)."
 }
 
 function Remove-Legacy {
@@ -697,6 +744,7 @@ switch ($PSCmdlet.ParameterSetName) {
     'Install'   { Install-Agent }
     'Repair'    { Repair-Agent }
     'Uninstall' { Uninstall-Agent }
+    'Configure' { Set-AgentInterval }
     'Payload'   { Get-Payload | ConvertTo-Json -Depth 6 }
     default     { Send-Report }
 }

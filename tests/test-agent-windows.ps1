@@ -171,6 +171,22 @@ Check ($r.Code -eq 0) '-Repair exits 0'
 Check ((Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json).Key -eq $TestKey) 'key kept'
 Check (Test-OnlySystemAdmins $Config $false) 'permissions after -Repair'
 
+Step '5a. -Configure -Interval: report frequency (#290)'
+$r = Invoke-Agent @('-Configure', '-Interval', '12h')
+Check ($r.Code -eq 0) '-Configure -Interval 12h exits 0'
+$cfgNow = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+Check ($cfgNow.Interval -eq '12h' -and $cfgNow.Key -eq $TestKey) 'agent.json: Interval 12h, key kept'
+$task = Get-ScheduledTask -TaskName 'NightWarden agent'
+Check ("$($task.Triggers[0].Repetition.Interval)" -eq 'PT12H') "task repeats every 12 h ($($task.Triggers[0].Repetition.Interval))"
+Check ("$($task.Triggers[0].Repetition.Duration)" -match '^P3650D$|^P\d+D') "repetition lasts years, not one day ($($task.Triggers[0].Repetition.Duration))"
+Check (Test-OnlySystemAdmins $Config $false) 'permissions after -Configure'
+$r = Invoke-Agent @('-Configure', '-Interval', '5m')
+Check ($r.Code -ne 0) '-Interval outside the list is refused'
+$r = Invoke-Agent @('-Repair')
+Check ((Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json).Interval -eq '12h') '-Repair keeps the interval'
+$r = Invoke-Agent @('-Configure', '-Interval', '1d')
+Check ("$((Get-ScheduledTask -TaskName 'NightWarden agent').Triggers[0].Repetition.Interval)" -eq '') 'back to daily: no repetition'
+
 Step '5b. no key: no prompt in a non-interactive run, clear error, configuration unchanged'
 $before = Get-Content -LiteralPath $Config -Raw
 $r = Invoke-Agent @('-Install', '-Url', $Url)
@@ -329,7 +345,7 @@ Remove-LocalUser -Name $userName
 Step 'Report sections: watched services, file versions, HTTP/2 (#969)'
 # Only the collecting functions (read only) are loaded from the agent script; nothing is installed or sent.
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Agent, [ref]$null, [ref]$null)
-$want = @('Get-RegValue', 'Get-ListenScope', 'Get-Services', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles', 'Get-SqlServers', 'Get-ServerRoles')
+$want = @('Get-RegValue', 'Get-ListenScope', 'Get-Services', 'Get-FileVersion', 'Get-RegFlag', 'Get-WinFiles', 'Get-SqlServers', 'Get-ServerRoles', 'Get-Exchange')
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $n.Name }, $true)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
 $svc = Get-Services
@@ -345,6 +361,8 @@ Check ($null -eq $wf.system_web -or $wf.system_web -match '^\d+(\.\d+){3}$') "wi
 Check ($null -eq $wf.http2_tls -or $wf.http2_tls -is [bool]) 'winfiles: http2_tls bool or null'
 $roles = Get-ServerRoles
 Check ($null -eq $roles -or @($roles | Where-Object { "$_" -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*$' }).Count -eq 0) "roles: names ($(@($roles).Count))"
+$ex = @(Get-Exchange)
+Check ($null -ne $ex) "exchange: list ($($ex.Count))"   # runner has no Exchange: empty list without error
 $sql = @(Get-SqlServers)
 Check ($null -ne $sql) "sqlserver: list ($($sql.Count) instances)"
 foreach ($i in $sql) { Check ("$($i.version)" -match '^\d{2}\.\d+\.\d+\.\d+$') "sqlserver: $($i.instance) version $($i.version)" }
